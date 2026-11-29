@@ -24,14 +24,20 @@ import sys
 import tomllib
 from pathlib import Path
 
+RAISE_PASS_LIMIT = 32
 SETTLE_PASS_LIMIT = 8
+RESOLVER_CONFLICT = "failed to select a version"
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
+
+
+class AlignmentError(Exception):
+    pass
 
 
 def version_key(version):
     match = VERSION_RE.match(version)
     if match is None:
-        raise ValueError(f"unparsable version {version!r}")
+        raise AlignmentError(f"unparsable version {version!r}")
     major, minor, patch, pre = match.groups()
     return (int(major), int(minor), int(patch), 0 if pre else 1, pre or "")
 
@@ -76,27 +82,58 @@ def dependency_depths(lock_path):
     return depth
 
 
+def same_bucket(version, versions):
+    return [v for v in versions if compat_bucket(v) == compat_bucket(version)]
+
+
 def pick_target(old, consumer_versions):
     newer = [v for v in consumer_versions if version_key(v) > version_key(old)]
     if not newer:
         return None
-    same = [v for v in newer if compat_bucket(v) == compat_bucket(old)]
+    same = same_bucket(old, newer)
     if same:
         return max(same, key=version_key)
-    if any(compat_bucket(v) == compat_bucket(old) for v in consumer_versions):
+    if same_bucket(old, consumer_versions):
         return None
     return max(newer, key=version_key)
 
 
 def settle_target(current, consumer_versions, initial_versions):
-    same = [v for v in consumer_versions if compat_bucket(v) == compat_bucket(current)]
+    same = same_bucket(current, consumer_versions)
     if not same:
         return None
     target = max(same, key=version_key)
-    floor = [v for v in initial_versions if compat_bucket(v) == compat_bucket(current)]
+    floor = same_bucket(current, initial_versions)
     if target == current or (floor and version_key(target) <= version_key(max(floor, key=version_key))):
         return None
     return target
+
+
+def classify(final, consumer, initial):
+    states = {"matched": [], "still_refused": [], "off_consumer": [], "fork_ahead": [], "fork_only": []}
+    for name in sorted(set(final) & set(consumer)):
+        for version in sorted(final[name], key=version_key):
+            entry = {"name": name, "version": version}
+            if version in consumer[name]:
+                states["matched"].append(entry)
+                continue
+            moved = version not in initial.get(name, set())
+            same = same_bucket(version, consumer[name])
+            newer = [v for v in consumer[name] if version_key(v) > version_key(version)]
+            if same and version_key(max(same, key=version_key)) > version_key(version):
+                states["still_refused"].append({**entry, "consumer": max(same, key=version_key)})
+            elif not same and newer:
+                states["still_refused"].append({**entry, "consumer": max(newer, key=version_key)})
+            elif moved:
+                states["off_consumer"].append({**entry, "consumer": sorted(consumer[name], key=version_key)})
+            elif same:
+                states["fork_ahead"].append({**entry, "consumer": max(same, key=version_key)})
+            else:
+                states["fork_only"].append({**entry, "consumer": sorted(consumer[name], key=version_key)})
+    for name in sorted(set(final) - set(consumer)):
+        for version in sorted(final[name] - initial.get(name, set()), key=version_key):
+            states["off_consumer"].append({"name": name, "version": version, "consumer": []})
+    return states
 
 
 def refusal_reason(stderr):
@@ -112,7 +149,12 @@ def run_cargo_update(workspace, args):
         capture_output=True,
         text=True,
     )
-    return result.returncode == 0, refusal_reason(result.stderr)
+    if result.returncode == 0:
+        return True, ""
+    reason = refusal_reason(result.stderr)
+    if RESOLVER_CONFLICT in result.stderr:
+        return False, reason
+    raise AlignmentError(f"cargo update {' '.join(args)} failed without a resolver conflict: {reason}")
 
 
 class Aligner:
@@ -123,6 +165,9 @@ class Aligner:
         self.initial = registry_packages(self.lock_path)
         self.aligned = []
         self.refusals = {}
+        shared = set(self.consumer) & set(self.initial)
+        if not shared:
+            raise AlignmentError("the consumer lock shares no registry packages with the fork lock")
 
     def precise(self, name, old, target, phase):
         if old not in registry_packages(self.lock_path).get(name, set()):
@@ -157,35 +202,44 @@ class Aligner:
                 progress = True
         return progress
 
+    def raise_until_stable(self):
+        for _ in range(RAISE_PASS_LIMIT):
+            if not self.raise_pass():
+                return
+        raise AlignmentError(f"raise phase still moving after {RAISE_PASS_LIMIT} passes")
+
     def group_pass(self):
         current = registry_packages(self.lock_path)
         group = sorted(
-            (name, old)
+            (name, old, target)
             for (name, old, target) in self.refusals
             if old in current.get(name, set()) and compat_bucket(old) == compat_bucket(target)
         )
         if not group:
             return False
-        args = [arg for name, old in group for arg in ("--package", f"{name}@{old}")]
+        members = ", ".join(f"{name}@{old}" for name, old, _ in group)
+        saved = self.lock_path.read_bytes()
+        args = [arg for name, old, _ in group for arg in ("--package", f"{name}@{old}")]
         ok, reason = run_cargo_update(self.workspace, args)
-        names = ", ".join(f"{name}@{old}" for name, old in group)
-        if not ok:
-            print(f"GROUP-REFUSED {names}: {reason}", flush=True)
-            return False
+        if ok:
+            for name, old, target in group:
+                moved = same_bucket(old, registry_packages(self.lock_path).get(name, set()))
+                for version in moved:
+                    if version != target:
+                        run_cargo_update(
+                            self.workspace, ["--package", f"{name}@{version}", "--precise", target]
+                        )
         after = registry_packages(self.lock_path)
-        moved = False
-        for name, old in group:
-            for new in sorted(after.get(name, set()) - current.get(name, set()), key=version_key):
-                if compat_bucket(new) == compat_bucket(old):
-                    self.refusals = {
-                        key: value
-                        for key, value in self.refusals.items()
-                        if key[:2] != (name, old)
-                    }
-                    self.aligned.append({"name": name, "old": old, "new": new, "phase": "group"})
-                    print(f"ALIGNED  [group] {name} {old} -> {new}", flush=True)
-                    moved = True
-        return moved
+        landed = ok and all(target in after.get(name, set()) for name, _, target in group)
+        if not landed:
+            self.lock_path.write_bytes(saved)
+            print(f"GROUP-UNREACHED {members}: kept the fork's versions. {reason}", flush=True)
+            return False
+        for name, old, target in group:
+            self.refusals.pop((name, old, target), None)
+            self.aligned.append({"name": name, "old": old, "new": target, "phase": "group"})
+            print(f"ALIGNED  [group] {name} {old} -> {target}", flush=True)
+        return True
 
     def settle_pass(self):
         current = registry_packages(self.lock_path)
@@ -204,11 +258,9 @@ class Aligner:
         return progress
 
     def run(self):
-        while self.raise_pass():
-            pass
+        self.raise_until_stable()
         if self.group_pass():
-            while self.raise_pass():
-                pass
+            self.raise_until_stable()
         for _ in range(SETTLE_PASS_LIMIT):
             if not self.settle_pass():
                 break
@@ -216,33 +268,33 @@ class Aligner:
 
     def report(self):
         final = registry_packages(self.lock_path)
-        refused = [
-            {"name": name, "old": old, "new": new, "reason": reason}
-            for (name, old, new), reason in sorted(self.refusals.items())
-            if old in final.get(name, set())
-        ]
-        off_consumer = []
-        for name in sorted(set(self.initial) | set(final)):
-            before, after = self.initial.get(name, set()), final.get(name, set())
-            for version in sorted(after - before, key=version_key):
-                if version not in self.consumer.get(name, set()):
-                    off_consumer.append({"name": name, "version": version, "before": sorted(before)})
-                    print(f"OFF-CONSUMER {name} {version} (was {sorted(before)})", flush=True)
-        for item in refused:
-            print(f"STILL-REFUSED {item['name']} {item['old']} -> {item['new']}", flush=True)
-        return {"aligned": self.aligned, "refused": refused, "off_consumer": off_consumer}
+        states = classify(final, self.consumer, self.initial)
+        for item in states["still_refused"]:
+            print(f"STILL-REFUSED {item['name']} {item['version']} (consumer {item['consumer']})", flush=True)
+        for item in states["off_consumer"]:
+            print(f"OFF-CONSUMER {item['name']} {item['version']} (consumer {item['consumer']})", flush=True)
+        for item in states["fork_ahead"]:
+            print(f"FORK-AHEAD {item['name']} {item['version']} (consumer {item['consumer']})", flush=True)
+        for item in states["fork_only"]:
+            print(f"FORK-ONLY {item['name']} {item['version']} (consumer {item['consumer']})", flush=True)
+        return {"aligned": self.aligned, **states}
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--consumer-lock", required=True, type=Path)
     parser.add_argument("--workspace", default=Path("."), type=Path)
     parser.add_argument("--report", type=Path)
-    args = parser.parse_args()
-    report = Aligner(args.workspace.resolve(), args.consumer_lock).run()
+    args = parser.parse_args(argv)
+    try:
+        report = Aligner(args.workspace.resolve(), args.consumer_lock).run()
+    except AlignmentError as error:
+        print(f"ERROR {error}", flush=True)
+        return 2
     print(
-        f"SUMMARY  aligned={len(report['aligned'])} refused={len(report['refused'])} "
-        f"off_consumer={len(report['off_consumer'])}",
+        f"SUMMARY  aligned={len(report['aligned'])} matched={len(report['matched'])} "
+        f"still_refused={len(report['still_refused'])} off_consumer={len(report['off_consumer'])} "
+        f"fork_ahead={len(report['fork_ahead'])} fork_only={len(report['fork_only'])}",
         flush=True,
     )
     if args.report:

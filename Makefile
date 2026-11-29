@@ -60,6 +60,9 @@ check-rust-file-size:
 	python3 -B -m unittest scripts/check_rust_file_size_test.py
 	./scripts/check_rust_file_size.sh
 
+check-lock-align-script:
+	python3 -B -m unittest scripts/align_lock_to_consumer_test.py
+
 # The scheduled Java-interop regression net (dev/java-interop/, discovered dynamically).
 # Full set — what .github/workflows/nightly_interop.yml runs. Needs mvn + JDK 11 + cargo
 # (hard-fails if absent, never skips). See scripts/run_interop_suites.sh for the contract.
@@ -77,7 +80,7 @@ check-msrv:
 	cargo +$(MSRV_VERSION) check --workspace
 
 check: check-fmt check-clippy check-toml cargo-machete check-agent-artifacts \
-	check-matrix-anchors check-comment-blocks check-rust-file-size
+	check-matrix-anchors check-comment-blocks check-rust-file-size check-lock-align-script
 
 doc-test:
 	cargo test --no-fail-fast --doc --all-features --workspace

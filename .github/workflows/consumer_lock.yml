@@ -20,6 +20,11 @@ name: Consumer lock
 on:
   schedule:
     - cron: '29 5 * * 3'
+  pull_request:
+    paths:
+      - ".github/workflows/consumer_lock.yml"
+      - "scripts/align_lock_to_consumer.py"
+      - "scripts/align_lock_to_consumer_test.py"
   workflow_dispatch:
     inputs:
       consumer_ref:
@@ -28,7 +33,7 @@ on:
         default: main
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -57,24 +62,48 @@ jobs:
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
 
-      - name: Fetch the consumer lockfile
+      - name: Alignment script tests
+        run: python3 -B -m unittest scripts/align_lock_to_consumer_test.py
+
+      - name: Resolve the consumer ref and fetch its lockfile
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          if [[ ! "${CONSUMER_REF}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ || "${CONSUMER_REF}" == *..* || "${CONSUMER_REF}" == */ ]]; then
+            echo "consumer_ref '${CONSUMER_REF}' is not a plain branch, tag or commit name" >&2
+            exit 1
+          fi
+          CONSUMER_SHA="$(curl -fsSL --retry 3 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github.sha" \
+            "https://api.github.com/repos/${CONSUMER_REPO}/commits/${CONSUMER_REF}")"
+          if [[ ! "${CONSUMER_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "could not resolve ${CONSUMER_REPO}@${CONSUMER_REF} to a commit" >&2
+            exit 1
+          fi
+          echo "CONSUMER_SHA=${CONSUMER_SHA}" >> "$GITHUB_ENV"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/consumer.Cargo.lock" \
-            "https://raw.githubusercontent.com/${CONSUMER_REPO}/${CONSUMER_REF}/Cargo.lock"
+            "https://raw.githubusercontent.com/${CONSUMER_REPO}/${CONSUMER_SHA}/Cargo.lock"
 
       - name: Align shared packages to the consumer lockfile
+        id: align
         shell: bash
         run: |
+          set +e
           python3 -I scripts/align_lock_to_consumer.py \
             --consumer-lock "$RUNNER_TEMP/consumer.Cargo.lock" \
-            --report "$RUNNER_TEMP/align-report.json" | tee "$RUNNER_TEMP/align.log"
+            --report "$RUNNER_TEMP/align-report.json" > "$RUNNER_TEMP/align.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/align.log"
           {
-            echo "### Lock alignment to ${CONSUMER_REPO}@${CONSUMER_REF}"
+            echo "### Lock alignment to ${CONSUMER_REPO}@${CONSUMER_REF} (${CONSUMER_SHA})"
             echo '```'
-            grep -E '^(SUMMARY|REFUSED|OFF-CONSUMER)' "$RUNNER_TEMP/align.log" || true
+            grep -E '^(SUMMARY|ERROR|GROUP-UNREACHED|STILL-REFUSED|OFF-CONSUMER|FORK-AHEAD|FORK-ONLY)' "$RUNNER_TEMP/align.log" || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           git diff --stat -- Cargo.lock
+          exit "$status"
 
       - name: Cache Rust artifacts
         uses: swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
@@ -85,4 +114,5 @@ jobs:
         run: cargo test --locked -p iceberg --lib --no-fail-fast
 
       - name: DataFusion lib tests
+        if: ${{ !cancelled() && steps.align.outcome == 'success' }}
         run: cargo test --locked -p iceberg-datafusion --lib --no-fail-fast

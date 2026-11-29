@@ -245,7 +245,7 @@ The canonical entry points are in the [Makefile](Makefile) (run from the repo ro
 make build         # cargo build --all-targets --all-features --workspace
 make check         # fmt --check + clippy -D warnings + taplo TOML check + cargo-machete (unused deps)
                    #   + check-agent-artifacts + check-matrix-anchors + check-comment-blocks
-                   #   + Rust source-file size
+                   #   + Rust source-file size + lock-alignment script tests
 make unit-test     # doc tests + lib tests only (faster)
 make test          # docker-up + cargo nextest run --all-targets --all-features --workspace
 make check-msrv    # cargo +<MSRV> check --workspace
@@ -273,7 +273,8 @@ cargo fmt --all -- --check
   **TOML:** `taplo`. **Unused deps:** `cargo machete`. **Prose:** `typos`.
 
 CI lives in [.github/workflows/](.github/workflows/) — `ci.yml` (Rust), `ci_typos.yml`, `audit.yml`,
-`codeql.yml`, `nightly_interop.yml`, `stale.yml`. (Python binding CI/release workflows were removed
+`codeql.yml`, `nightly_interop.yml`, `stale.yml`, `consumer_lock.yml` (weekly fork lib tests at
+RePark's resolved dependency versions). (Python binding CI/release workflows were removed
 with the Python layer; the `publish.yml` and website jobs the old contract listed no longer exist —
 corrected against the live directory 2026-08-22.) `ci.yml` also runs the ASF license-header check
 ([.licenserc.yaml](.licenserc.yaml)): **every `.md` file needs the ASF header**. The sanctioned
