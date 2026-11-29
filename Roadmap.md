@@ -59,10 +59,9 @@ layers are removed in Phase 0.
 
 ## For a new session — start here
 
-1. Read [AGENTS.md](AGENTS.md) (intent, prohibitions, conventions, read order) → this `Roadmap.md` →
-   [docs/parity/GAP_MATRIX.md](docs/parity/GAP_MATRIX.md) (per-capability status — the ONLY status
-   record) → [docs/testing.md](docs/testing.md) → [task/lessons.md](task/lessons.md) in full →
-   [task/todo.md](task/todo.md) (the live plan).
+1. Follow the read order in [AGENTS.md](AGENTS.md) `<read_order>`, its one home. It includes this
+   file and [docs/parity/GAP_MATRIX.md](docs/parity/GAP_MATRIX.md), the ONLY status record. The
+   testing contract is [docs/testing.md](docs/testing.md).
 2. **`main` is the owned 0.9.1 base.** Start from `main` or a short-lived feature branch off it.
    Where each phase stands: the one-line Status on each phase below; where each CAPABILITY stands:
    the GAP_MATRIX. Increment-level narrative lives in [task/todo-archive/](task/todo-archive/) and
@@ -161,7 +160,8 @@ full commit surface). Remaining parity work is re-ranked by **what the query eng
   the "Read: merge-on-read apply" row flipped ✅ (eq-key coverage extended 2026-06-28 #138;
   `advance_to` gap-group hardening #139) — see the GAP_MATRIX cell. (2) **CDC row-level changelog** —
   `UpdateBefore`/`UpdateAfter` + accepting ranges that carry row-level DELETE manifests
-  (`IncrementalChangelogScan` is whole-data-file-level only today). (3) the **ORC/Avro DATA-read residue**
+  *(corrected 2026-11-28: opt-in acceptance of those ranges and `ChangelogReader` have landed;
+  what is still open is on row R123)*. (3) the **ORC/Avro DATA-read residue**
   (footer codec / nested + V3 types / the Avro `timestamptz` mapping) — only if the engine queries
   non-parquet tables.
 - **PULL-BASED (only on a concrete engine need):** `TransactionAction` made `pub` (custom commit actions);
@@ -192,48 +192,18 @@ every GAP_MATRIX capability status are unchanged.
 > split-planning / `LockManager` prose fixed against the matrix; the dead `test/engine-mor-equivalence`
 > pointer re-aimed at `crates/iceberg/tests/interop_scan_exec.rs`; stray agent-output tags stripped from
 > both parity docs; commit-outcome-taxonomy row added at the matrix TAIL — row R157 — so existing row
-> numbers are untouched; priority re-homed to `task/todo.md` §"ACTIVE (2026-07-01)"). Per-capability
-> status lives ONLY in the
+> numbers are untouched; priority re-homed to `task/todo.md` §"ACTIVE (2026-07-01)"); **reconciled
+> 2026-11-28** (the restated ✅ / 🟡 / ❌ capability lists had drifted from the matrix and are
+> replaced by the dated baseline below). Per-capability status lives ONLY in the
 > [GAP_MATRIX](docs/parity/GAP_MATRIX.md); this screen is a one-paragraph orientation that links there.
+
+**Baseline (2026-11-28):** fork `main` is `b6e578dc` (2026-11-13), the revision RePark pins. The
+matrix has 88 capability rows: 44 ✅, 40 🟡, 4 ❌ (rows R89, R128, R130, R156).
 
 **Base:** upstream `iceberg` 0.9.1, dependency family at datafusion 54.1 / arrow 58.4 / parquet 58.4 (MSRV 1.94, bumped 2026-08-05), owned
 fork on `main` since 2026-06-07. No Python layers. Offline lib suite green (**2,593 `#[test]`/`#[tokio::test]`
 in the `iceberg` crate `src/`; ≈3,125 workspace-wide** — measured 2026-06-19);
 Docker suites via `make test`; `sqllogictest` needs `protoc`.
-
-**Interop-proven ✅:** the Phase-1 evolution surface (`UpdateSchema`, `UpdatePartitionSpec`,
-`ManageSnapshots` ref-ops + snapshot refs + `cherrypick`/WAP); merge-on-read DATA-level scan
-execution (full {position, equality} × {Java-writes, Rust-writes} × {unpartitioned, partitioned});
-the deletion-vector writer + its DV row-delta commit (both directions); **`merge_append` data-level
-interop both directions** (fixtures A + G, 2026-06-11 — moved out of the deferred bucket); scan
-PLANNING; the COMPLETE inspection-table set incl. `readable_metrics`; the landed maintenance actions'
-interop (`ExpireSnapshots` `ReachableFileCleanup` A3, partition-stats Z3/R2/R3, `ComputeTableStats`
-theta-blob I1); **incremental append + changelog scans both directions (2026-06-17, rows R122/R123 —
-row-level CDC remains named residue)**. See the matrix for the exact ✅ rows + flip dates.
-
-**Built but interop-deferred 🟡:** the metadata-level write actions (`DeleteFiles`, `OverwriteFiles`,
-`ReplacePartitions`, `RewriteFiles`, `RowDelta`, `RewriteManifests` — Java-judged via the 8-step
-chain); their **conflict validations are now interop-proven both directions (2026-06-15/16, PRs
-#64-#69)** — the remaining 🟡 residue on those rows is the row-filter / multi-spec-DATA /
-DELETE-file-rewrite interop slices, not conflict validation; residual evaluation;
-scan-metrics model + emission; views (memory + REST + SQL landed, interop'd I2 — Glue/S3Tables view
-ops are parity-correct-unsupported, NOT a gap — rows R126/R127); `variant` (binary read+write byte-exact
-both sides; shredded-parquet FILE I/O gated behind parquet's opt-in `variant_experimental` feature, not a version floor — see row R88); **ORC + Avro
-DATA-file READ** (landed + Java→Rust interop-proven — rows R118/R119; the WRITE half landed via PR-5 — the 🟡 residue is now the Direction-2 interop proof, see the matrix).
-Per-row status + residue: the matrix.
-
-**Missing ❌:** `geometry`/`geography`
-types, encryption, `SessionCatalog` (assessed-deferred dead surface — row R128), the maintenance
-residue (`SnapshotTable`/`MigrateTable` only — they need external sources), and
-`commitTransaction(List<TableCommit>)` (REST multi-table commit, split out). *(No longer missing —
-flipped 2026-06-17: `RewritePositionDeleteFiles` ✅ (row R136); `ComputePartitionStats` action +
-`UpdatePartitionStatistics` ✅ (row R140); the `unknown` V3 type ✅ (row R91); `validateAppendOnly` ✅
-(row R146); the Catalog accessors `name()`/`properties()`/`invalidate*` 🟡 (row R151); the
-`conflictDetectionFilter`-on-`DeleteFiles`/`ReplacePartitions` items are VOID — `javap`-proven not
-in Java 1.10.0. And flipped 2026-06-19: `BatchScan` ✅ (row R124); ORC+Avro DATA **read** 🟡
-(rows R118/R119); `RewriteTablePath` 🟡 built+interop (row R139); events/listeners ✅ (row R144);
-`LockManager` ❌→🟡 in-memory impl + tests (row R129). And flipped 2026-09-22: ORC/Avro DATA-file **write** 🟡 (rows R118/R119 — ORC and Avro on all 4 D-4 doors call `for_format`, Parquet deletes + Parquet compaction keep the pre-existing `ParquetWriterBuilder` wrapped as `AnyFileWriterBuilder::Parquet`; residue is the Direction-2 interop proof). See GAP_MATRIX. Anchored 2026-07-01 — the
-bare parenthesized numbers had drifted stale, 10 of 11 resolving to the wrong row.)*
 
 **Row-by-row truth:** [docs/parity/GAP_MATRIX.md](docs/parity/GAP_MATRIX.md).
 
@@ -286,20 +256,20 @@ detail and live status live in [docs/parity/GAP_MATRIX.md](docs/parity/GAP_MATRI
 - **Exit criteria:** each action matches the Java contract with unit + interop tests; GAP_MATRIX
   rows ✅. **Met for the entire surface** (all three capabilities bidirectionally interop-proven).
   V3 groundwork is largely closed here: `timestamp_ns`/`timestamptz_ns` ✅ with the
-  `MIN_FORMAT_VERSIONS` gate enforced, `variant` schema-type entry + gate landed, and `unknown` is now a fully interop-proven ✅ row (row
-  89 — schema-type entry + V3 gate + metadata round-trip interop; the gate now covers `timestamp_ns`/`variant`/`unknown` through
+  `MIN_FORMAT_VERSIONS` gate enforced, `variant` schema-type entry + gate landed, and `unknown` has its schema-type entry, V3 gate and metadata round-trip interop (row
+  R91, which names the data-file residue — corrected 2026-11-28; the gate now covers `timestamp_ns`/`variant`/`unknown` through
   the SAME `min_format_version`/`check_compatibility` mechanism); the remaining `MIN_FORMAT_VERSIONS`
   arms (`geometry`/`geography`) are Phase-4 type-breadth items, not Phase-1 groundwork. Increment
   narratives: [task/todo-archive/phase1.md](task/todo-archive/phase1.md).
 
-### Phase 2 — Write engine  ·  **Status: 🟡 nearly complete (the FULL action set + the COMPLETE DV write surface [row ✅ 2026-06-11] + `cherrypick`; metadata-level interop Java-judged throughout. Remaining: real-catalog hardening, multi-spec writes, data-level write-action interop, `stageOnly`/`removeRows` residue)**
+### Phase 2 — Write engine  ·  **Status: 🟡 nearly complete (the FULL action set + the DV write surface [row R114] + `cherrypick`; metadata-level interop Java-judged throughout. Remaining: real-catalog hardening, multi-spec writes, data-level write-action interop, `stageOnly`/`removeRows` residue)**
 - **Goal:** the full commit/write surface beyond fast-append.
 - **Gates on:** Phase 1.
 - **Key deliverables:** `DeleteFiles`, `OverwriteFiles`, `ReplacePartitions`, `RewriteFiles`,
   `RowDelta` + position-delete/DV writers, `RewriteManifests`, merge append, multi-op transactions +
   optimistic-concurrency retry validated against Glue + S3 Tables.
 - **Where it stands:** per-action status: GAP_MATRIX (the only status record). The DV writer + its
-  row-delta commit are ✅ (interop both directions, 2026-06-11); `merge_append` data-level interop is
+  row-delta commit are interop-proven both directions (2026-06-11; row R114 names the residue); `merge_append` data-level interop is
   now ✅ both directions; conflict-validation interop is proven for all 5 write actions (#64-#69).
   Remaining in-phase: real-catalog (Glue + S3 Tables) hardening, data-level interop for the remaining
   write actions, and the builder surface is now fully ported (GAP_MATRIX row R146 ✅): `validateAppendOnly`
@@ -327,13 +297,14 @@ detail and live status live in [docs/parity/GAP_MATRIX.md](docs/parity/GAP_MATRI
   stay open and named on it: the ORC stored-column arm has no oracle, because Java's ORC reader
   sits outside `iceberg-core`, and the ranged-split refusal is still reachable through the public
   `PartitionWork` seam.
-  Remaining: CDC-merge (row-level) + strict-evaluator completion (per-row status: GAP_MATRIX).
+  Remaining: the row-level changelog residue (row R123 — the opt-in row-level task taxonomy and
+  `ChangelogReader` landed, corrected 2026-11-28) + strict-evaluator completion (row R121).
   *(Corrected 2026-07-01: the stale "split planning (row 146)" entry removed — it landed ✅
   2026-06-17, as headline item 4 below already records.)*
 - **Exit criteria:** scans match Java result-for-result with reporting parity. Narratives:
   [task/todo-archive/phase3.md](task/todo-archive/phase3.md).
 
-### Phase 4 — Format & type breadth  ·  **Status: 🟡 partial (V3-type front advanced; data-file formats untouched)**
+### Phase 4 — Format & type breadth  ·  **Status: 🟡 partial (V3-type front advanced; ORC + Avro data read and write landed, rows R118/R119)**
 - **Goal:** data-file format and V3 type coverage on par with Java `data/`.
 - **Gates on:** Phase 1 (types in spec).
 - **Key deliverables:** ORC + Avro **data** file read/write; remaining V3 types end-to-end — variant
@@ -381,7 +352,7 @@ detail and live status live in [docs/parity/GAP_MATRIX.md](docs/parity/GAP_MATRI
 - **Exit criteria:** view lifecycle works on the priority catalogs with interop tests; session/lock gaps
   closed.
 
-### Phase 6 — Maintenance actions & encryption  ·  **Status: 🟡 partial (9 of 12 ActionsProvider actions built — only `SnapshotTable`/`MigrateTable`/`RewriteTablePath` remain ❌; encryption ❌)**
+### Phase 6 — Maintenance actions & encryption  ·  **Status: 🟡 partial (10 of 12 ActionsProvider actions built — only `SnapshotTable`/`MigrateTable` remain ❌, row R139; encryption ❌)**
 - **Goal:** the engine-agnostic action layer + encryption.
 - **Gates on:** Phase 2 (writes) and Phase 3 (scans).
 - **Key deliverables:** `ExpireSnapshots`, `DeleteOrphanFiles`, `RewriteDataFiles` (compaction),
@@ -393,8 +364,8 @@ detail and live status live in [docs/parity/GAP_MATRIX.md](docs/parity/GAP_MATRI
   `RewritePositionDeleteFiles` (✅ 2026-06-17), `DeleteReachableFiles` + `ConvertEqualityDeleteFiles`
   (✅, interop-proven), `ComputeTableStats` (theta-NDV, interop I1), and the `ComputePartitionStats`
   ACTION + `UpdatePartitionStatistics` commit surface (✅ 2026-06-17) over the partition-stats COMPUTE
-  core + on-disk write (interop Z3/R2/R3). Genuinely ❌: `SnapshotTable`/`MigrateTable`/`RewriteTablePath`
-  (need external sources), encryption. Per-row status: GAP_MATRIX.
+  core + on-disk write (interop Z3/R2/R3). Genuinely ❌: `SnapshotTable`/`MigrateTable`
+  (need external sources), encryption. `RewriteTablePath` is built (row R139). Per-row status: GAP_MATRIX.
 - **Exit criteria:** maintenance actions match Java behavior with tests; encryption round-trips.
 
 ### Phase 7 — Continuous parity  ·  **Status: ❌ (ongoing)**
@@ -458,7 +429,7 @@ format-sensitive work still leads; well-templated breadth follows.
 3. **Format & type breadth:** variant (incl. shredding — frontier; exact-byte class) and
    geometry/geography (`unknown` is ✅ at the metadata level — row R91); ORC + Avro data files
    (READ landed 🟡 — rows R118/R119; the WRITE half landed via PR-5, the Direction-2 interop proof remains; templated breadth → Opus).
-4. **Scan completion:** CDC-merge (row-level) is the remaining open slice; split planning (row R148),
+4. **Scan completion:** the row-level changelog residue (row R123) is the remaining open slice; split planning (row R148),
    `BatchScan` (row R124), and incremental-scan interop (rows R122/R123) all LANDED ✅ 2026-06-17;
    strict-evaluator completion mostly templated → Opus.
 5. **`LockManager` — CLOSED** (row R129 ✅; behavioral-conformance interop landed, #136 — corrected

@@ -115,8 +115,19 @@ Two supported paths, proven equivalent:
    path == built-in scan, live set pinned exactly) *(2026-07-01 note: previously over-claimed as
    deletefilter coverage, then recorded as owed; now landed)*.
 
-Incremental reads: `IncrementalAppendScan` / `IncrementalChangelogScan` (whole-data-file level;
-row-level CDC is an open queue item). Branch/tag reads via `use_ref`.
+Incremental reads: `IncrementalAppendScan` / `IncrementalChangelogScan`. Branch/tag reads via
+`use_ref`. Changelog reads (corrected 2026-11-28):
+
+- The default changelog scan plans whole-data-file tasks. If a non-`replace` snapshot in the
+  range has a delete manifest, the scan fails `FeatureUnsupported`.
+- `with_row_level_deletes(true)` accepts that range. It also plans `ChangelogTaskKind::DeletedRows`
+  tasks for the row-level deletes in the range.
+- `iceberg::arrow::ChangelogReader` reads changelog tasks to Arrow and appends the changelog trio
+  (§3). It refuses a `DeletedRows` task with `FeatureUnsupported`. To emit deleted rows, the engine
+  reads that task itself.
+- The library does not pair deletes and inserts into UPDATE_BEFORE / UPDATE_AFTER rows.
+
+Parity scope and status: row R123.
 
 ## 3. Reserved metadata columns
 
@@ -130,7 +141,7 @@ request by field id through `project_field_ids`). The DML-critical set:
 | `_deleted` | `RESERVED_FIELD_ID_DELETED` | changelog / deleted-row exposure |
 | `_spec_id` | `RESERVED_FIELD_ID_SPEC_ID` | partition-spec provenance |
 | `_partition` | `RESERVED_FIELD_ID_PARTITION` | partition struct (routing; delete-file stamping) |
-| changelog trio | `RESERVED_FIELD_ID_CHANGE_TYPE` / `RESERVED_FIELD_ID_CHANGE_ORDINAL` / `RESERVED_FIELD_ID_COMMIT_SNAPSHOT_ID` (columns `_change_type` / `_change_ordinal` / `_commit_snapshot_id`) | CDC reads |
+| changelog trio | `RESERVED_FIELD_ID_CHANGE_TYPE` / `RESERVED_FIELD_ID_CHANGE_ORDINAL` / `RESERVED_FIELD_ID_COMMIT_SNAPSHOT_ID` (columns `_change_type` / `_change_ordinal` / `_commit_snapshot_id`) | CDC reads; `ChangelogReader` appends them (§2) |
 | delete-file schema | `RESERVED_FIELD_ID_DELETE_FILE_PATH` (`file_path`) / `RESERVED_FIELD_ID_DELETE_FILE_POS` (`pos`) — NOT `RESERVED_FIELD_ID_POS`, which is the different `_pos` metadata column | writing position-delete files (2147483546 / 2147483545) |
 
 The engine-boundary proof (#116): scan `_file`/`_pos` → write position-delete → `RowDelta` commit
@@ -491,4 +502,5 @@ fails after drop.
       landed/absent/still-unknown in-process); the row stays 🟡 only for the credentialed
       real-catalog slice.
 - [ ] `TransactionAction` `pub` (pull-based, per the re-anchor) → document custom commit actions.
-- [ ] Row-level CDC changelog lands → extend §2/§3 changelog guidance.
+- [x] Changelog guidance in §2/§3 covers `ChangelogReader` and the opt-in row-level task
+      taxonomy (2026-11-28). What the reader still refuses: §2 and row R123.
