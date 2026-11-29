@@ -56,12 +56,45 @@ name, namespace, table name, property keys and values, metadata locations) goes 
 runtime values build error messages or locations, not SQL. This was checked by listing the
 interpolated names of every `format!` before `#[cfg(test)]`.
 
-## Public API
+## Public API and downstream effect
 
-Unchanged. `iceberg-catalog-sql` exposes `pub use catalog::*` only. `mod error` is private, so
-`from_sqlx_error(sqlx::Error)` and `from_sqlx_commit_error` are not public. The only sqlx type
-inside a public struct is the private `SqlCatalog::connection: AnyPool`. No builder signature
-changed. `iceberg-catalog-loader` uses sqlx only in tests.
+**The Rust signatures are unchanged.** `iceberg-catalog-sql` exposes only `pub use catalog::*`.
+`mod error` is private, so `from_sqlx_error(sqlx::Error)` and `from_sqlx_commit_error` are not
+public. The only sqlx type inside a public struct is the private field
+`SqlCatalog::connection: AnyPool`. No builder signature changed. `iceberg-catalog-loader` uses
+sqlx only in tests.
+
+**This is still a breaking change for consumers.**
+- `crates/catalog/sql/Cargo.toml` turns on only sqlx's `any` feature: no runtime and no driver. A
+  consumer supplies those through its own `sqlx` dependency.
+- Cargo unifies features only within one sqlx major. So the consumer's `sqlx` must now be 0.9,
+  where before it was 0.8.
+- A consumer that stays on `sqlx = "0.8"` gets two sqlx majors. That still compiles, with no
+  warning, and then fails the first time a catalog loads.
+
+The Critic's probe (`scratchpad/unit5-critic/probe-mixed`) had sqlx 0.9.1 with `any` alone,
+next to sqlx 0.8.6 with `any`, `sqlite` and `runtime-tokio`:
+- As set up, `AnyPoolOptions::connect` on the 0.9 side panicked with "one of the `runtime`
+  features of SQLx must be enabled" (`sqlx-core-0.9.1/src/pool/inner.rs:57`).
+- With `runtime-tokio` added to the 0.9 side only, the connect returned "no driver found for URL
+  scheme \"sqlite\"".
+
+The migration a consumer needs: move its `sqlx` dependency to 0.9, keeping the same runtime and
+driver features.
+
+No known consumer is affected, because RePark's lock at `862d7155a` has no sqlx. Giving
+`iceberg-catalog-sql` its own runtime and driver features would remove this trap, but that is new
+scope and is not done here.
+
+**The advisory fix reaches the fork's own lock only.** sqlx-sqlite 0.9.1 accepts
+`libsqlite3-sys >=0.30.1, <0.41.0`, which overlaps sqlx-sqlite 0.8's `^0.30.1`. So a graph that
+holds both majors with `sqlite` resolves a single `libsqlite3-sys` 0.30.1 (SQLite 3.46.0). It does
+not hit the `links = "sqlite3"` conflict. The Critic's `probe-links` checked this with
+`cargo generate-lockfile` (exit 0, resolves 0.30.1).
+
+A consumer is protected from RUSTSEC-2026-0459 only if it moves to sqlx 0.9 and re-resolves to
+`libsqlite3-sys` >= 0.39.0. The owner declined manifest version floors, so this PR does not force
+that.
 
 ## Lock moves
 
@@ -103,8 +136,11 @@ diff of the two locks):
   (`>=0.48,<=0.61`, `>=0.48.0, <=0.61.*`) allow both. 0.48.0 left the lock.
 - `quinn` 0.11.12 and `quinn-udp` 0.5.16: `socket2` 0.5.10 -> 0.6.5 (range `>=0.5, <0.7`).
   `prost-derive` 0.13.5: `itertools` 0.13.0 -> 0.14.0 (range `>=0.10.1, <=0.14`). Both old and
-  new versions stay in the lock. Cargo re-resolves every edge on an update and prefers the highest
-  locked version a range allows. Both new edges are the edges RePark's lock at `862d7155a` has.
+  new versions stay in the lock. The update re-pointed these edges to the highest locked version
+  each range allows. The Critic reproduced this byte for byte in a scratch copy, but did not
+  confirm a general cargo rule behind it. Both new edges match RePark's lock at `862d7155a`.
+  `prost-derive` is built, through orc-rust into `iceberg`. `quinn` is not in the fork's built
+  graph.
 - `hyper-rustls`, `reqwest`, `parking_lot_core`, `windows-sys` 0.52.0, `windows-targets` 0.52.6:
   only the lock's version suffix on a dependency name went away, because that dependency now has
   one version in the lock. Same package, same version.
@@ -175,6 +211,27 @@ Same machine and worktree `target/`, `taskset -c 16-31`, `CARGO_BUILD_JOBS=8`, `
 No catalog test needs Docker. All of them use SQLite files in temp directories. The per-test
 result lines of both crates are identical between base and tip. `cargo tree -p iceberg -i sqlx`
 matches no package, so the core crate does not reach sqlx.
+
+## Found, not fixed
+
+- **The `?` to `$N` rewrite is never tested.** SQLite accepts both forms, and no test uses
+  Postgres. Critic mutation M1 made `fetch_rows` and `execute_mapping_errors` send the raw query,
+  and the suite stayed green (81/81). This predates the PR.
+- **The table CAS check has no test.** Critic mutation M2 disabled both `rows_affected() == 0` CAS
+  checks. Only `test_view_concurrent_commits_second_conflicts_via_location_cas` failed, so the
+  table-commit CAS (`catalog.rs` around line 1166) is not covered. This also predates the PR.
+- **`AssertSqlSafe` sits inside the private helpers `fetch_rows` and `execute_mapping_errors`.**
+  Those helpers take any `&str`, so sqlx 0.9's SQL-safety check is off for every future caller.
+  Every current caller passes a `format!` over `static` names and literal `?`, so there is no
+  injection today. Taking `impl SqlSafeStr` in the helpers and wrapping at each call site would
+  keep the check visible to reviewers.
+- **One commit error can be misclassified (row R157).** In sqlx-mysql 0.9 (#3857,
+  `executor.rs:130-160`), a bind-count mismatch returns `Error::Protocol` before the statement is
+  sent. `from_sqlx_commit_error` maps `Protocol` to `CommitStateUnknown`, so this definite failure
+  would read as unknown. It cannot happen today: the CAS has 6 placeholders and 6 binds. It also
+  errs on the safe side, since an unknown outcome is never retried.
+- **sqlx now sets the fork's MSRV floor.** sqlx 0.9.1 declares `rust-version = "1.94.0"`, exactly
+  the fork's MSRV, so a future sqlx release that raises its MSRV raises the fork's.
 
 [#3723]: https://github.com/transact-rs/sqlx/pull/3723
 [#4042]: https://github.com/transact-rs/sqlx/pull/4042
