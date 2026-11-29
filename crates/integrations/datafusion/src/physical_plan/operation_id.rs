@@ -81,9 +81,6 @@ pub fn commit_operation_id(error: &DataFusionError) -> Option<&str> {
         {
             return Some(operation_id);
         }
-        if let Some(reused) = current.downcast_ref::<OperationIdReused>() {
-            return Some(reused.operation_id());
-        }
         node = current.source();
     }
     None
@@ -96,6 +93,29 @@ pub(crate) fn commit_error(error: Error, operation_id: &str) -> DataFusionError 
     to_datafusion_error(error.with_context(OPERATION_ID_PROP, operation_id))
 }
 
+pub(crate) fn refuse_marked_operation_id(table: &Table, operation_id: &str) -> DFResult<()> {
+    let marked = table.metadata().snapshots().find(|snapshot| {
+        snapshot
+            .summary()
+            .additional_properties
+            .get(OPERATION_ID_PROP)
+            .is_some_and(|stamped| stamped == operation_id)
+    });
+    match marked {
+        None => Ok(()),
+        Some(snapshot) => Err(to_datafusion_error(
+            Error::new(
+                ErrorKind::PreconditionFailed,
+                "the supplied operation id already marks a snapshot; nothing was committed",
+            )
+            .with_source(OperationIdReused {
+                operation_id: operation_id.to_string(),
+                snapshot_id: snapshot.snapshot_id(),
+            }),
+        )),
+    }
+}
+
 pub(crate) async fn refuse_reused_operation_id(
     catalog: &dyn Catalog,
     table: &Table,
@@ -105,18 +125,5 @@ pub(crate) async fn refuse_reused_operation_id(
         .load_table(table.identifier())
         .await
         .map_err(|error| commit_error(error, operation_id))?;
-    let marked = current.metadata().snapshots().find(|snapshot| {
-        snapshot
-            .summary()
-            .additional_properties
-            .get(OPERATION_ID_PROP)
-            .is_some_and(|stamped| stamped == operation_id)
-    });
-    match marked {
-        None => Ok(()),
-        Some(snapshot) => Err(DataFusionError::External(Box::new(OperationIdReused {
-            operation_id: operation_id.to_string(),
-            snapshot_id: snapshot.snapshot_id(),
-        }))),
-    }
+    refuse_marked_operation_id(&current, operation_id)
 }

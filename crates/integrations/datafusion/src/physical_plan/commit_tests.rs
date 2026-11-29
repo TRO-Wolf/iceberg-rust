@@ -47,6 +47,7 @@ pub(crate) struct MockWriteExec {
     schema: Arc<ArrowSchema>,
     data_files_json: Vec<String>,
     plan_properties: Arc<PlanProperties>,
+    executions: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl MockWriteExec {
@@ -67,7 +68,12 @@ impl MockWriteExec {
             schema,
             data_files_json,
             plan_properties,
+            executions: Arc::default(),
         }
+    }
+
+    pub(crate) fn executions(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.executions)
     }
 }
 
@@ -100,6 +106,8 @@ impl ExecutionPlan for MockWriteExec {
         _partition: usize,
         _context: Arc<TaskContext>,
     ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        self.executions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Create a record batch with the serialized data files
         let array = Arc::new(StringArray::from(self.data_files_json.clone())) as ArrayRef;
         let index = Arc::new(UInt64Array::from(vec![0; self.data_files_json.len()])) as ArrayRef;

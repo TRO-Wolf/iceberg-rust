@@ -41,7 +41,7 @@ use iceberg::writer::partitioning::fanout_writer::ascending_partition_order;
 use crate::physical_plan::commit_order::apply_commit_order;
 use crate::physical_plan::delete::IsolationLevel;
 use crate::physical_plan::operation_id::{
-    IcebergOperationId, commit_error, refuse_reused_operation_id,
+    IcebergOperationId, commit_error, refuse_marked_operation_id, refuse_reused_operation_id,
 };
 use crate::physical_plan::{DATA_FILES_COL_NAME, WRITE_PARTITION_INDEX_COL_NAME};
 use crate::to_datafusion_error;
@@ -275,6 +275,10 @@ impl ExecutionPlan for IcebergCommitExec {
         let stream = futures::stream::once(async move {
             let mut data_files: Vec<(u64, DataFile)> = Vec::new();
             let mut total_record_count: u64 = 0;
+
+            if let Some(supplied) = &supplied_operation_id {
+                refuse_marked_operation_id(&table, supplied.as_str())?;
+            }
 
             // Execute and collect results from the input coalesced plan
             let mut batch_stream = input_plan.execute(0, context)?;

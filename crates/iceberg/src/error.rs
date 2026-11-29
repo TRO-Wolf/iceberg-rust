@@ -573,12 +573,6 @@ Source: networking error
         )
     }
 
-    /// Risk: the unknown-outcome commit class is silently LOST when a caller decorates the error
-    /// (context / retryable flag / source) — a downstream `kind()` check would then misroute a
-    /// may-have-landed commit onto the retry or terminal branch (the duplicate-commit footgun,
-    /// GAP_MATRIX row R157). Pins that `CommitStateUnknown` survives `with_context` +
-    /// `with_retryable` + `with_source`, and that the source chain stays reachable through
-    /// `std::error::Error::source()`.
     #[test]
     fn test_context_value_reads_first_entry_by_key() {
         let error = Error::new(ErrorKind::CommitStateUnknown, "commit outcome unknown")
@@ -592,6 +586,12 @@ Source: networking error
         assert_eq!(error.kind(), ErrorKind::CommitStateUnknown);
     }
 
+    /// Risk: the unknown-outcome commit class is silently LOST when a caller decorates the error
+    /// (context / retryable flag / source) — a downstream `kind()` check would then misroute a
+    /// may-have-landed commit onto the retry or terminal branch (the duplicate-commit footgun,
+    /// GAP_MATRIX row R157). Pins that `CommitStateUnknown` survives `with_context` +
+    /// `with_retryable` + `with_source`, and that the source chain stays reachable through
+    /// `std::error::Error::source()`.
     #[test]
     fn test_commit_state_unknown_kind_survives_wrapping() {
         let inner = anyhow!("connection reset by peer mid-response");

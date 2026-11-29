@@ -48,6 +48,7 @@ enum CommitScript {
     LoseRequest,
     LoseRequestTagged,
     RejectFirstRetryable,
+    RejectAlwaysRetryable,
 }
 
 #[derive(Debug)]
@@ -68,6 +69,10 @@ impl ScriptedCommitCatalog {
             update_calls: AtomicUsize::new(0),
             unreachable: AtomicBool::new(false),
         })
+    }
+
+    fn blind(&self) {
+        self.unreachable.store(true, Ordering::SeqCst);
     }
 
     fn update_calls(&self) -> usize {
@@ -172,6 +177,11 @@ impl Catalog for ScriptedCommitCatalog {
             CommitScript::LoseRequestTagged => Err(self
                 .lose_reply()
                 .with_context(OPERATION_ID_PROP, "tagged-op")),
+            CommitScript::RejectAlwaysRetryable => Err(Error::new(
+                ErrorKind::CatalogCommitConflicts,
+                "requirement failed: the table changed",
+            )
+            .with_retryable(true)),
             CommitScript::RejectFirstRetryable if call == 0 => Err(Error::new(
                 ErrorKind::CatalogCommitConflicts,
                 "requirement failed: the table changed",
@@ -220,19 +230,40 @@ fn commit_exec(
     files_json: Vec<String>,
     insert_op: InsertOp,
 ) -> IcebergCommitExec {
+    commit_exec_counted(table, catalog, files_json, insert_op).0
+}
+
+fn commit_exec_counted(
+    table: &Table,
+    catalog: Arc<dyn Catalog>,
+    files_json: Vec<String>,
+    insert_op: InsertOp,
+) -> (IcebergCommitExec, Arc<AtomicUsize>) {
+    let input = MockWriteExec::new(files_json);
+    let executions = input.executions();
     let arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new(
         DATA_FILES_COL_NAME,
         DataType::Utf8,
         false,
     )]));
-    IcebergCommitExec::new(
+    let exec = IcebergCommitExec::new(
         table.clone(),
         catalog,
-        Arc::new(MockWriteExec::new(files_json)),
+        Arc::new(input),
         arrow_schema,
         insert_op,
         table.metadata().default_partition_spec().clone(),
-    )
+    );
+    (exec, executions)
+}
+
+fn top_level_iceberg_error(error: &DataFusionError) -> &Error {
+    match error {
+        DataFusionError::External(inner) => inner
+            .downcast_ref::<Error>()
+            .expect("the External wrapper holds the iceberg::Error itself"),
+        other => panic!("commit errors stay DataFusionError::External, got {other:?}"),
+    }
 }
 
 async fn run(exec: &IcebergCommitExec, context: Arc<TaskContext>) -> DFResult<Vec<RecordBatch>> {
@@ -312,6 +343,10 @@ async fn lost_reply_unknown_outcome(insert_op: InsertOp) -> TestResult {
     assert_eq!(iceberg_kind(&error), Some(ErrorKind::CommitStateUnknown));
     let operation_id = commit_operation_id(&error).expect("the unknown outcome carries the id");
     assert_eq!(error.to_string().matches(OPERATION_ID_PROP).count(), 1);
+    assert!(matches!(error, DataFusionError::External(_)));
+    let top = top_level_iceberg_error(&error);
+    assert_eq!(top.kind(), ErrorKind::CommitStateUnknown);
+    assert!(!top.retryable());
     assert!(uuid::Uuid::parse_str(operation_id).is_ok());
     assert_eq!(scripted.update_calls(), 1);
     let landed = memory.load_table(&ident()).await?;
@@ -358,6 +393,10 @@ async fn test_append_still_unknown_outcome_error_carries_id() -> TestResult {
 
     assert_eq!(iceberg_kind(&error), Some(ErrorKind::CommitStateUnknown));
     assert_eq!(commit_operation_id(&error), Some("still-unknown-1"));
+    assert!(matches!(error, DataFusionError::External(_)));
+    let top = top_level_iceberg_error(&error);
+    assert_eq!(top.kind(), ErrorKind::CommitStateUnknown);
+    assert!(!top.retryable());
     assert_eq!(scripted.update_calls(), 1);
     let unchanged = memory.load_table(&ident()).await?;
     assert_eq!(unchanged.metadata().snapshots().len(), 0);
@@ -456,7 +495,7 @@ async fn test_supplied_id_already_in_history_is_refused() -> TestResult {
         .current_snapshot_id()
         .expect("first head");
 
-    let second = commit_exec(
+    let (second, second_input_runs) = commit_exec_counted(
         &after_first,
         Arc::clone(&memory),
         file_json(&after_first, "second.parquet")?,
@@ -466,11 +505,14 @@ async fn test_supplied_id_already_in_history_is_refused() -> TestResult {
         .await
         .expect_err("a reused operation id is refused");
 
-    let refusal = reused(&error).expect("the refusal is OperationIdReused");
+    let top = top_level_iceberg_error(&error);
+    assert_eq!(top.kind(), ErrorKind::PreconditionFailed);
+    assert!(!top.retryable());
+    assert_eq!(commit_operation_id(&error), None);
+    let refusal = reused(&error).expect("the refusal source is OperationIdReused");
     assert_eq!(refusal.operation_id(), "reused-op");
     assert_eq!(refusal.snapshot_id(), first_snapshot);
-    assert_eq!(commit_operation_id(&error), Some("reused-op"));
-    assert_eq!(iceberg_kind(&error), None);
+    assert_eq!(second_input_runs.load(Ordering::SeqCst), 0);
     let unchanged = memory.load_table(&ident()).await?;
     assert_eq!(
         unchanged.metadata_location(),
@@ -494,7 +536,7 @@ async fn test_supplied_id_already_in_history_is_refused() -> TestResult {
 #[tokio::test]
 async fn test_supplied_id_landed_after_planning_is_refused() -> TestResult {
     let (memory, table) = setup_table(HashMap::new()).await?;
-    let frozen = commit_exec(
+    let (frozen, frozen_input_runs) = commit_exec_counted(
         &table,
         Arc::clone(&memory),
         file_json(&table, "frozen.parquet")?,
@@ -513,7 +555,13 @@ async fn test_supplied_id_landed_after_planning_is_refused() -> TestResult {
         .await
         .expect_err("an id that landed after planning is refused");
 
-    let refusal = reused(&error).expect("the refusal is OperationIdReused");
+    assert_eq!(frozen_input_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        top_level_iceberg_error(&error).kind(),
+        ErrorKind::PreconditionFailed
+    );
+    assert_eq!(commit_operation_id(&error), None);
+    let refusal = reused(&error).expect("the refusal source is OperationIdReused");
     assert_eq!(
         Some(refusal.snapshot_id()),
         after_first.metadata().current_snapshot_id()
@@ -523,6 +571,63 @@ async fn test_supplied_id_landed_after_planning_is_refused() -> TestResult {
         unchanged.metadata_location(),
         after_first.metadata_location()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_retryable_commit_error_keeps_its_flag_and_carries_id() -> TestResult {
+    let (memory, table) = setup_table(fast_commit_properties()).await?;
+    let scripted = ScriptedCommitCatalog::new(
+        Arc::clone(&memory),
+        CommitScript::RejectAlwaysRetryable,
+        false,
+    );
+    let exec = commit_exec(
+        &table,
+        scripted.clone(),
+        file_json(&table, "rejected.parquet")?,
+        InsertOp::Append,
+    );
+
+    let error = run(&exec, supplied("rejected-op"))
+        .await
+        .expect_err("a rejection that outlasts the retry budget surfaces");
+
+    assert!(matches!(error, DataFusionError::External(_)));
+    let top = top_level_iceberg_error(&error);
+    assert_eq!(top.kind(), ErrorKind::CatalogCommitConflicts);
+    assert!(top.retryable());
+    assert_eq!(commit_operation_id(&error), Some("rejected-op"));
+    assert_eq!(scripted.update_calls(), 4);
+    let unchanged = memory.load_table(&ident()).await?;
+    assert_eq!(unchanged.metadata().snapshots().len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_reuse_check_load_failure_carries_id_and_sends_nothing() -> TestResult {
+    let (memory, table) = setup_table(HashMap::new()).await?;
+    let scripted =
+        ScriptedCommitCatalog::new(Arc::clone(&memory), CommitScript::LandThenLoseReply, false);
+    scripted.blind();
+    let exec = commit_exec(
+        &table,
+        scripted.clone(),
+        file_json(&table, "unchecked.parquet")?,
+        InsertOp::Append,
+    );
+
+    let error = run(&exec, supplied("unchecked-op"))
+        .await
+        .expect_err("the reuse check cannot load the table");
+
+    let top = top_level_iceberg_error(&error);
+    assert_eq!(top.kind(), ErrorKind::Unexpected);
+    assert!(!top.retryable());
+    assert_eq!(commit_operation_id(&error), Some("unchecked-op"));
+    assert_eq!(scripted.update_calls(), 0);
+    let unchanged = memory.load_table(&ident()).await?;
+    assert_eq!(unchanged.metadata().snapshots().len(), 0);
     Ok(())
 }
 
