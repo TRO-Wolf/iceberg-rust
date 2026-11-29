@@ -123,8 +123,8 @@ Incremental reads: `IncrementalAppendScan` / `IncrementalChangelogScan`. Branch/
 - `with_row_level_deletes(true)` accepts that range. It also plans `ChangelogTaskKind::DeletedRows`
   tasks for the row-level deletes in the range.
 - `iceberg::arrow::ChangelogReader` reads changelog tasks to Arrow and appends the changelog trio
-  (§3). It refuses a `DeletedRows` task with `FeatureUnsupported`. To emit deleted rows, the engine
-  reads that task itself.
+  (§3). The stream yields `FeatureUnsupported` when it reaches a `DeletedRows` task. To emit
+  deleted rows, the engine reads that task itself.
 - The library does not pair deletes and inserts into UPDATE_BEFORE / UPDATE_AFTER rows.
 
 Parity scope and status: row R123.
@@ -273,6 +273,9 @@ grow MERGE semantics; it will not (out of parity scope).
   partition-aware `TaskWriter` (`task_writer.rs`) consumes the precomputed `_partition` column
   and routes per row. Clustered input may use the cheaper clustered writer.
 - Sort-order application before write is engine-owned; core records the order.
+- An engine that builds its own data-file `ParquetWriterBuilder` must pass
+  `with_metrics_config(MetricsConfig::for_table(metadata)?)`. `ParquetWriterBuilder::new` keeps the
+  static `truncate(16)` default and ignores `write.metadata.metrics.*`. Position deletes: §7a.
 
 ### 7a. Partition-spec identity on every written file · **NORMATIVE (2026-07-25)**
 
@@ -359,7 +362,7 @@ partition, …)` — so a Java-written file can never claim a spec the table doe
   The read side can bind a position delete to one data file by the `referenced_data_file` field or by
   EQUAL `file_path` column bounds. Fork writers (2026-08-03 QB Leg B) **do** emit exact full
   `file_path` bounds via `position_delete_writer_properties()` (`set_statistics_truncate_length(None)`)
-  combined with `MetricsConfig::for_position_delete` (Full mode) — so the equal-bounds leg works for
+  combined with `MetricsConfig::for_position_delete_table` (Full mode) — so the equal-bounds leg works for
   single-path / file-granularity deletes. They still do **not** set `referenced_data_file` (Java
   `PositionDeleteWriter` through 1.11.0 never does for parquet position deletes; only the V3 DV
   writer does). A multi-file partition-granularity delete with unequal path bounds still routes by
@@ -372,8 +375,9 @@ partition, …)` — so a Java-written file can never claim a spec the table doe
   did: the property is not persisted when unset and the two Java defaults DISAGREE —
   `TableProperties.DELETE_GRANULARITY_DEFAULT` is PARTITION while `SparkWriteConf.deleteGranularity()`
   defaults to FILE, and Spark writes FILE. (Bytecode-verified by the RePark consumer, 2026-07-25.)
-- Keep `MetricsConfig::for_position_delete` **and** `position_delete_writer_properties()` so
-  `file_path`/`pos` bounds stay Full **and** exact (pruning + equal-bounds routing).
+- Keep `MetricsConfig::for_position_delete_table(metadata)` (Java `forPositionDelete(Table)`) **and**
+  `position_delete_writer_properties()` so `file_path`/`pos` bounds stay Full **and** exact (pruning +
+  equal-bounds routing).
 
 ## 8. Commit semantics
 

@@ -160,8 +160,9 @@ full commit surface). Remaining parity work is re-ranked by **what the query eng
   the "Read: merge-on-read apply" row flipped ✅ (eq-key coverage extended 2026-06-28 #138;
   `advance_to` gap-group hardening #139) — see the GAP_MATRIX cell. (2) **CDC row-level changelog** —
   `UpdateBefore`/`UpdateAfter` + accepting ranges that carry row-level DELETE manifests
-  *(corrected 2026-11-28: opt-in acceptance of those ranges and `ChangelogReader` have landed;
-  what is still open is on row R123)*. (3) the **ORC/Avro DATA-read residue**
+  *(corrected 2026-11-28: the `UpdateBefore`/`UpdateAfter` variants are declared and pairing is
+  engine-side; opt-in acceptance of those ranges and `ChangelogReader` have landed; what is still
+  open is on row R123)*. (3) the **ORC/Avro DATA-read residue**
   (footer codec / nested + V3 types / the Avro `timestamptz` mapping) — only if the engine queries
   non-parquet tables.
 - **PULL-BASED (only on a concrete engine need):** `TransactionAction` made `pub` (custom commit actions);
@@ -197,8 +198,8 @@ every GAP_MATRIX capability status are unchanged.
 > replaced by the dated baseline below). Per-capability status lives ONLY in the
 > [GAP_MATRIX](docs/parity/GAP_MATRIX.md); this screen is a one-paragraph orientation that links there.
 
-**Baseline (2026-11-28):** fork `main` is `b6e578dc` (2026-11-13), the revision RePark pins. The
-matrix has 88 capability rows: 44 ✅, 40 🟡, 4 ❌ (rows R89, R128, R130, R156).
+**Baseline:** fork `main` at `b6e578dc` (2026-11-13), the revision RePark pins as of 2026-11-28.
+The matrix has 88 capability rows: 44 ✅, 40 🟡, 4 ❌.
 
 **Base:** upstream `iceberg` 0.9.1, dependency family at datafusion 54.1 / arrow 58.4 / parquet 58.4 (MSRV 1.94, bumped 2026-08-05), owned
 fork on `main` since 2026-06-07. No Python layers. Offline lib suite green (**2,593 `#[test]`/`#[tokio::test]`
@@ -427,7 +428,7 @@ format-sensitive work still leads; well-templated breadth follows.
    `ConvertEqualityDeleteFiles`, `Compute{Table,Partition}Stats` (built, interop-proven). Remaining
    ❌: `SnapshotTable`/`MigrateTable` (need external sources); `RewriteTablePath` is 🟡 (built + interop — row R139).
 3. **Format & type breadth:** variant (incl. shredding — frontier; exact-byte class) and
-   geometry/geography (`unknown` is ✅ at the metadata level — row R91); ORC + Avro data files
+   geometry/geography (`unknown`: row R91); ORC + Avro data files
    (READ landed 🟡 — rows R118/R119; the WRITE half landed via PR-5, the Direction-2 interop proof remains; templated breadth → Opus).
 4. **Scan completion:** the row-level changelog residue (row R123) is the remaining open slice; split planning (row R148),
    `BatchScan` (row R124), and incremental-scan interop (rows R122/R123) all LANDED ✅ 2026-06-17;
