@@ -72,7 +72,7 @@ sqlx only in tests.
 - A consumer that stays on `sqlx = "0.8"` gets two sqlx majors. That still compiles, with no
   warning, and then fails the first time a catalog loads.
 
-The Critic's probe (`scratchpad/unit5-critic/probe-mixed`) had sqlx 0.9.1 with `any` alone,
+The Critic's probe crate (not committed) had sqlx 0.9.1 with `any` alone,
 next to sqlx 0.8.6 with `any`, `sqlite` and `runtime-tokio`:
 - As set up, `AnyPoolOptions::connect` on the 0.9 side panicked with "one of the `runtime`
   features of SQLx must be enabled" (`sqlx-core-0.9.1/src/pool/inner.rs:57`).
@@ -89,7 +89,7 @@ scope and is not done here.
 **The advisory fix reaches the fork's own lock only.** sqlx-sqlite 0.9.1 accepts
 `libsqlite3-sys >=0.30.1, <0.41.0`, which overlaps sqlx-sqlite 0.8's `^0.30.1`. So a graph that
 holds both majors with `sqlite` resolves a single `libsqlite3-sys` 0.30.1 (SQLite 3.46.0). It does
-not hit the `links = "sqlite3"` conflict. The Critic's `probe-links` checked this with
+not hit the `links = "sqlite3"` conflict. A second Critic probe crate (not committed) checked this with
 `cargo generate-lockfile` (exit 0, resolves 0.30.1).
 
 A consumer is protected from RUSTSEC-2026-0459 only if it moves to sqlx 0.9 and re-resolves to
@@ -231,7 +231,8 @@ matches no package, so the core crate does not reach sqlx.
   would read as unknown. It cannot happen today: the CAS has 6 placeholders and 6 binds. It also
   errs on the safe side, since an unknown outcome is never retried.
 - **sqlx now sets the fork's MSRV floor.** sqlx 0.9.1 declares `rust-version = "1.94.0"`, exactly
-  the fork's MSRV, so a future sqlx release that raises its MSRV raises the fork's.
+  the fork's MSRV. sqlx keeps 1.94 for the whole 0.9 cycle, so a higher sqlx MSRV would reach
+  the fork only through a later sqlx line or a re-resolve that picks one up.
 
 [#3723]: https://github.com/transact-rs/sqlx/pull/3723
 [#4042]: https://github.com/transact-rs/sqlx/pull/4042
