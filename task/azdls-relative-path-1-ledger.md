@@ -161,16 +161,20 @@ sends, and any live ADLS account.
 
 ## 3. Fix
 
-`raw_path_after_authority(location)` in `azdls.rs`:
+`raw_path_after_authority(location, scheme)` in `azdls.rs`. `scheme` is the scheme `url::Url`
+parsed; its `Display` text is the lowercase canonical form.
 
-1. `location.split_once("://")`; no `://` gives `DataInvalid` ("No '://' after the scheme").
+1. `location.strip_prefix("<scheme>://")`. Anything else gives `DataInvalid` ("Path does not start
+   with <scheme>://"). This is Java's anchored, case-sensitive `^(abfss?|wasbs?)://`. Round 1 used
+   an unanchored `split_once("://")`; §4.1 has why that was wrong.
 2. The authority ends at the first `/`, `?` or `#` (Java group 2). The rest is the raw path. No
    delimiter gives `""`.
 3. A Java line terminator (LF, CR, U+0085, U+2028, U+2029) in the path gives `DataInvalid`
    ("Line terminator in path"), as Java's `matches()` does.
 
 `azdls_resolve` returns that slice as `relative_path`. It still parses with `url::Url` first, so
-scheme, filesystem, account and endpoint validation is unchanged. The slice index comes from
+filesystem, account and endpoint validation is unchanged. Both error messages print the location
+with `escape_debug()`, so a control character cannot split the message. The slice index comes from
 `str::find` on ASCII delimiters, so it is always a char boundary. No arithmetic and no panic path
 remain. The result does not depend on the `url` version.
 
@@ -196,7 +200,8 @@ is the same. The existing tests pin the leading-`/` form.
 | `?x`, `#x` | `""` | `?x`, `#x` |
 | `/a<TAB>b.parquet` | `a<TAB>b.parquet` | `/a<TAB>b.parquet` |
 | `/a<LF>b.parquet` and the other four terminators | wrong key, `Ok` | `DataInvalid` |
-| `abfss:/<TAB>/myfs@…/dir/file.parquet` (`url` removes the tab) | `Ok("/dir/file.parquet")` | `DataInvalid` (no raw `://`) |
+| `abfss:/<TAB>/myfs@…/dir/file.parquet` (`url` removes the tab) | `Ok("/dir/file.parquet")` | `DataInvalid` (does not start with `abfss://`) |
+| `/wh/x://y/f` | ok | `/wh/x://y/f` (Java `wh/x://y/f`) |
 
 ## 4. Tests
 
@@ -220,18 +225,21 @@ filesystem is `myfs`.
 | `test_azdls_relative_path_filesystem_root_with_trailing_slash` | root, with and without `/` | green by design |
 | `test_azdls_relative_path_other_schemes_keep_raw_suffix` | `abfs`, `wasbs`, `wasb` | red: `?b.parquet` |
 | `test_azdls_relative_path_rejects_java_line_terminators` | Java rejects line terminators | red: old returns `Ok` |
-| `test_azdls_relative_path_rejects_location_without_raw_authority_separator` | typed error when no raw `://` | red: old returns `Ok("/dir/file.parquet")` |
+| `test_azdls_relative_path_rejects_control_character_in_scheme_separator` (round 2; replaces round 1's `…rejects_location_without_raw_authority_separator`) | `url` removes a control character before or inside `://`, so an unanchored split lands in the path | red on main and on `263d9b591`; §4.1 |
+| `test_azdls_relative_path_rejects_scheme_not_exact_lowercase_at_start` (round 2) | Java rejects an uppercase or mixed-case scheme and leading whitespace | red on main and on `263d9b591`; §4.1 |
+| `test_azdls_relative_path_keeps_scheme_separator_inside_path` (round 2) | `://` inside the path stays path text | green on main and on `263d9b591` by design; kills `rsplit_once` |
 
 The existing `test_azdls_filesystem_root_resolves_to_empty_path` stays green.
 
 The probe table's panic row asks for a typed error. Java accepts that location, so the test
-asserts the correct key instead. The typed-error tests are the two `rejects_*` tests, the inputs
-the fix cannot split the way Java does.
+asserts the correct key instead. The typed-error tests are the three `rejects_*` tests, the inputs
+Java rejects. Each asserts `DataInvalid`, the specific message, and (for the scheme tests) that the
+message has no raw LF.
 
 ### Red-on-old evidence
 
-- Old production code with the final test block, url 2.5.8 (main's lock): **11 red out of 71**.
-  The red set is the 11 tests marked red above, without the caret test.
+- Round 1. Old production code with the round-1 test block, url 2.5.8 (main's lock): **11 red out
+  of 71**. The red set is the round-1 tests marked red above, without the caret test.
 - Old production code with the first test block, url 2.5.9 (`cargo update -p url --precise 2.5.9`,
   which changed only `url` 2.5.8 → 2.5.9 and `form_urlencoded` 1.2.2 → 1.2.3): **12 red out of
   21** run (filter `azdls`). The extra red test is the caret test. The final test block differs
@@ -242,9 +250,9 @@ the fix cannot split the way Java does.
 - The lock was restored with `git checkout -- Cargo.lock`; `cmp` against a backup and
   `git diff --quiet origin/main -- Cargo.lock` both passed.
 
-### Mutants
+### Round-1 mutants (on `263d9b591`)
 
-Applied one at a time to the final production code, each run against the full
+Applied one at a time to the round-1 production code, each run against the full
 `iceberg-storage-opendal --all-features --lib` population (71). A mutant whose anchor does not
 match exactly once hard-fails and restores the file.
 
@@ -261,34 +269,100 @@ match exactly once hard-fails and restores the file.
 | M6 split on the first `:` | 17 red out of 71 | every raw-suffix test, both root tests, `…rejects_location_without_raw_authority_separator`, `test_azdls_create_operator`, the lib.rs operator-cache test |
 | M7 struct stores `url.path()` | 0 red out of 71 (survived) | led to removing the dead field; no longer applicable |
 
-Every count above comes from a run on the final test text. After every run the file was restored
-and `cmp` against the saved original passed.
+Every count above comes from a run on the round-1 test text. After every run the file was restored
+and `cmp` against the saved original passed. §4.2 has the round-2 rerun.
 
-## 5. Divergences found, not fixed here (named in row R131)
+### 4.1 Round 2: Critic S2-1, the unanchored split
 
-Owner questions. Neither one changes the defect fix.
+`url::Url::parse` removes tab, LF and CR anywhere in the input. With round 1's
+`split_once("://")`, a control character before or inside `://` still parsed, and the split found
+the first literal `://`, which was inside the path. The key moved. A relative path of `""` is the
+filesystem root, so `delete_prefix` (`storage_impl.rs`) calls `remove_all("/")`, and `list` treats
+the whole filesystem as under the location. Main does not have this failure (it gave
+`/wh/a://b/data/f.parquet` for the first row), so round 1 was a regression.
 
-1. **Scheme and leading whitespace.** Java's `^(abfss?|wasbs?)://` is case-sensitive and anchored.
-   The fork parses with `url::Url`, which lowercases the scheme and trims leading C0/space. A probe
-   on the fixed code gave `ABFSS://myfs@…/a` → `Ok("/a")` and ` abfss://myfs@…/a` → `Ok("/a")`.
-   Java throws for both. Matching Java would reject locations the fork accepts today.
-2. **OpenDAL path normalization (all OpenDAL backends).** `Operator` calls `normalize_path` before
-   each request. It trims whitespace, strips every leading `/` and collapses `//`. Java keeps the
-   raw text after one leading `/`. So `//a//b` gives key `a/b` in the fork and `/a//b` in Java. A
-   path with leading or trailing whitespace also differs. This is an OpenDAL-layer property shared
-   with S3, GCS and OSS.
-3. **Authority line terminators.** Java's `[^/?#]+` accepts LF in the authority
-   (`abfss://my<LF>fs@…` → container `my<LF>fs`). `url::Url` removes it. This unit does not change
-   authority parsing.
+The fix anchors on the exact parsed scheme (§3 step 1). It also makes the fork reject uppercase or
+mixed-case schemes and leading whitespace, as Java does. **This is a deliberate behaviour change:**
+main and `263d9b591` accept `ABFSS://…`, `Abfss://…` and ` abfss://…`; the fork now returns
+`DataInvalid` for them.
+
+Java oracle (`Oracle2.java`, iceberg-azure 1.10.0) and a per-row probe through `azdls_resolve` on
+`263d9b591` production code:
+
+| Location (`H` = `myfs@myaccount.dfs.core.windows.net`) | `263d9b591` | Java 1.10.0 | Now |
+|---|---|---|---|
+| `abfss:<TAB>//H/wh/a://b/data/f.parquet` | `Ok("/data/f.parquet")` | throws | `DataInvalid` |
+| `abfss:/<TAB>/H/wh/a://b` | `Ok("")` (filesystem root) | throws | `DataInvalid` |
+| `abfss:<LF>//H/wh/a://b/c` | `Ok("/c")` | throws | `DataInvalid` |
+| `abfss:/<TAB>/H/dir/file.parquet` | `DataInvalid` (old message) | throws | `DataInvalid` |
+| `abfss<TAB>://H/dir/file.parquet` | `Ok("/dir/file.parquet")` | throws | `DataInvalid` |
+| `ab<TAB>fss://H/dir/file.parquet` | `Ok("/dir/file.parquet")` | throws | `DataInvalid` |
+| `ABFSS://H/dir/file.parquet` | `Ok("/dir/file.parquet")` | throws | `DataInvalid` |
+| `Abfss://H/dir/file.parquet` | `Ok("/dir/file.parquet")` | throws | `DataInvalid` |
+| ` abfss://H/dir/file.parquet` | `Ok("/dir/file.parquet")` | throws | `DataInvalid` |
+| `ABFS://H/dir/file.parquet` | `Ok("/dir/file.parquet")` | throws | `DataInvalid` |
+| `WASBS://myfs@myaccount.blob.core.windows.net/dir/file.parquet` | `Ok("/dir/file.parquet")` | throws | `DataInvalid` |
+| `WASB://myfs@myaccount.blob.core.windows.net/dir/file.parquet` | `Ok("/dir/file.parquet")` | throws | `DataInvalid` |
+| `abfss://H/wh/x://y/f` | `Ok("/wh/x://y/f")` | `wh/x://y/f` | `Ok("/wh/x://y/f")` |
+
+`263d9b591` gets 11 of the 12 reject rows wrong. The fourth row it already rejected, with a
+message that printed the raw tab. With the round-2 tests on `263d9b591` production code the suite
+is **2 red out of 73**: both scheme tests. Each loop stops at its first wrong row, so the per-row
+results above come from the probe, not from the test output.
+
+Critic S3-1: nothing pinned `://` inside the path, so `split_once` → `rsplit_once` survived 71/71.
+`…keeps_scheme_separator_inside_path` now pins it.
+
+### 4.2 Round-2 mutants
+
+One at a time on the round-2 production code, full lib population (**73**):
+
+| Mutant | Result | Killed by (first failing row) |
+|---|---|---|
+| M8 unanchored `split_once("://")` (round 1's form) | 2 red out of 73 | `…rejects_control_character_in_scheme_separator` (`abfss:<TAB>//…`), `…rejects_scheme_not_exact_lowercase_at_start` (`ABFSS://`) |
+| M9 `rsplit_once("://")` | 3 red out of 73 | `…keeps_scheme_separator_inside_path`, plus both scheme tests |
+| M10 case-insensitive anchor | 1 red out of 73 | `…rejects_scheme_not_exact_lowercase_at_start` (`ABFSS://`) |
+| M11 `trim_start()` before the anchor | 1 red out of 73 | `…rejects_scheme_not_exact_lowercase_at_start` (` abfss://`) |
+| M12 raw `location` in the anchor error message | 1 red out of 73 | `…rejects_control_character_in_scheme_separator` (`abfss:<LF>//…`, raw LF in message) |
+| M1 authority ends only at `/` | 1 red out of 73 | `…query_or_fragment_right_after_authority_is_path_text` |
+| M2 line-terminator check removed | 1 red out of 73 | `…rejects_java_line_terminators` |
+| M3 no delimiter → whole rest | 2 red out of 73 | both root tests |
+| M4 slice starts after the delimiter | 16 red out of 73 | every raw-suffix test (now including `…keeps_scheme_separator_inside_path`), `test_azdls_create_operator`, the lib.rs operator-cache test |
+| M5, M5b, M5c, M5d drop one terminator | 1 red out of 73 each | `…rejects_java_line_terminators`, on that terminator's row |
+
+Round 1's M6 (split on the first `:`) does not apply to the anchored form. M8 covers dropping the
+anchor. After every run the file was restored and `cmp` passed.
+
+## 5. Divergences and findings not fixed here
+
+Round 1's item 1 (scheme case and leading whitespace) is closed by round 2; see §4.1.
+
+1. **OpenDAL path normalization (named in row R131).** Java `ADLSLocation` strips exactly one
+   leading `/` and keeps the rest raw. OpenDAL's `Operator` calls `normalize_path` before every
+   request, on every OpenDAL backend: it trims whitespace, strips every leading `/` and collapses
+   `//`. So `abfss://H//a//b` gives key `a/b` in the fork and `/a//b` in Java, and a path with
+   leading or trailing whitespace also differs. This ledger makes no claim about Java's behaviour
+   for the other backends.
+2. **LF or tab in the authority (named in row R131, deferred).** Java's `[^/?#]+` keeps an LF or
+   tab in the container or host name (`abfss://my<LF>fs@…` → container `my<LF>fs`). `url::Url`
+   removes it, so the fork resolves a different filesystem. This unit does not change authority
+   parsing. There is no test that pins today's fork result (`Ok`): it would pin a known
+   divergence, and a later fix would have to delete it.
+3. **Operator cache key (Critic S4-4, ledger only, not tested).** The operator cache key is the
+   filesystem name alone (`lib.rs`, the `OpenDalStorage::Azdls` arm of `create_operator`). When
+   `config.account_name` and `config.endpoint` are both `None`, `abfss://fs@acctA…` and then
+   `abfss://fs@acctB…` would reuse acctA's operator, whose endpoint came from the first path.
+   The Critic found this by reading the source; nobody ran it. Candidate for a separate unit.
 
 ## 6. Gates
 
 | Gate | Exit |
 |---|---|
-| `cargo test -p iceberg-storage-opendal --all-features --lib` | 0 (71 passed) |
+| `cargo test -p iceberg-storage-opendal --all-features --lib` | 0 (73 passed) |
 | `make check` (fmt, clippy `-D warnings`, taplo, machete, agent-artifact, matrix-anchor, comment-block, file-size) | 0 |
 | `cargo check --workspace --no-default-features` | 0 |
 | `typos` | 0 |
+| `make check-matrix-anchors` | 0 |
 
 Every cargo command ran under `taskset -c 16-31` with `CARGO_BUILD_JOBS=8` and
 `CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never`. Main's tree has no lock-align script tests;

@@ -115,7 +115,7 @@ pub(crate) fn azdls_resolve<'a>(
     let path = absolute_path.parse::<AzureStoragePath>()?;
     match_path_with_config(&path, config, configured_scheme)?;
 
-    let relative_path = raw_path_after_authority(absolute_path)?;
+    let relative_path = raw_path_after_authority(absolute_path, &path.scheme)?;
 
     Ok(AzdlsResolved {
         filesystem: path.filesystem.clone(),
@@ -306,13 +306,19 @@ impl FromStr for AzureStoragePath {
 
 const JAVA_REGEX_LINE_TERMINATORS: [char; 5] = ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
 
-fn raw_path_after_authority(location: &str) -> Result<&str> {
-    let (_, authority_and_path) = location.split_once("://").ok_or_else(|| {
-        Error::new(
-            ErrorKind::DataInvalid,
-            format!("AzureStoragePath: No '://' after the scheme in path: {location}"),
-        )
-    })?;
+fn raw_path_after_authority<'a>(location: &'a str, scheme: &AzureStorageScheme) -> Result<&'a str> {
+    let scheme_prefix = format!("{scheme}://");
+    let authority_and_path = location
+        .strip_prefix(scheme_prefix.as_str())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::DataInvalid,
+                format!(
+                    "AzureStoragePath: Path does not start with {scheme_prefix}: {}",
+                    location.escape_debug()
+                ),
+            )
+        })?;
     let path = authority_and_path
         .find(['/', '?', '#'])
         .map_or("", |authority_end| &authority_and_path[authority_end..]);
@@ -688,13 +694,68 @@ mod tests {
         }
     }
 
+    fn assert_rejected_before_authority(location: &str, scheme: AzureStorageScheme) {
+        let err = resolve_relative_path(location, scheme).expect_err(&format!(
+            "{location:?} must be rejected: it does not start with the exact scheme and '://'"
+        ));
+        assert_eq!(err.kind(), iceberg::ErrorKind::DataInvalid, "{location:?}");
+        assert!(
+            err.message().contains("does not start with"),
+            "{location:?}: {err}"
+        );
+        assert!(!err.message().contains('\n'), "{location:?}: {err}");
+    }
+
     #[test]
-    fn test_azdls_relative_path_rejects_location_without_raw_authority_separator() {
-        let location = "abfss:/\t/myfs@myaccount.dfs.core.windows.net/dir/file.parquet";
-        let err = resolve_relative_path(location, AzureStorageScheme::Abfss)
-            .expect_err("a location without a raw '://' must be rejected");
-        assert_eq!(err.kind(), iceberg::ErrorKind::DataInvalid);
-        assert!(err.message().contains("No '://'"), "{err}");
+    fn test_azdls_relative_path_rejects_control_character_in_scheme_separator() {
+        for location in [
+            "abfss:\t//myfs@myaccount.dfs.core.windows.net/wh/a://b/data/f.parquet",
+            "abfss:/\t/myfs@myaccount.dfs.core.windows.net/wh/a://b",
+            "abfss:\n//myfs@myaccount.dfs.core.windows.net/wh/a://b/c",
+            "abfss:/\t/myfs@myaccount.dfs.core.windows.net/dir/file.parquet",
+            "abfss\t://myfs@myaccount.dfs.core.windows.net/dir/file.parquet",
+            "ab\tfss://myfs@myaccount.dfs.core.windows.net/dir/file.parquet",
+        ] {
+            assert_rejected_before_authority(location, AzureStorageScheme::Abfss);
+        }
+    }
+
+    #[test]
+    fn test_azdls_relative_path_rejects_scheme_not_exact_lowercase_at_start() {
+        let cases = [
+            (
+                "ABFSS://myfs@myaccount.dfs.core.windows.net/dir/file.parquet",
+                AzureStorageScheme::Abfss,
+            ),
+            (
+                "Abfss://myfs@myaccount.dfs.core.windows.net/dir/file.parquet",
+                AzureStorageScheme::Abfss,
+            ),
+            (
+                " abfss://myfs@myaccount.dfs.core.windows.net/dir/file.parquet",
+                AzureStorageScheme::Abfss,
+            ),
+            (
+                "ABFS://myfs@myaccount.dfs.core.windows.net/dir/file.parquet",
+                AzureStorageScheme::Abfs,
+            ),
+            (
+                "WASBS://myfs@myaccount.blob.core.windows.net/dir/file.parquet",
+                AzureStorageScheme::Wasbs,
+            ),
+            (
+                "WASB://myfs@myaccount.blob.core.windows.net/dir/file.parquet",
+                AzureStorageScheme::Wasb,
+            ),
+        ];
+        for (location, scheme) in cases {
+            assert_rejected_before_authority(location, scheme);
+        }
+    }
+
+    #[test]
+    fn test_azdls_relative_path_keeps_scheme_separator_inside_path() {
+        assert_abfss_relative_path("/wh/x://y/f");
     }
 
     #[test]
