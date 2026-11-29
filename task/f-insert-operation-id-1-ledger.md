@@ -49,7 +49,7 @@ move.
 The core crate had no context accessor, so `iceberg::Error::context_value(key)` is added (first
 entry wins; additive). `iceberg_datafusion::commit_operation_id(&DataFusionError)` walks the
 `std::error::Error::source()` chain and returns the id from the first `iceberg::Error` that
-carries it, or from an `OperationIdReused`. The walk is iterative and the chain is finite by
+carries it. The walk is iterative and the chain is finite by
 ownership, so no depth bound is needed.
 
 Sites: the `.apply(tx)` and `.commit(catalog)` results in both the Append and the Overwrite arm,
@@ -83,15 +83,31 @@ outside the transaction, so the refresh and re-apply loop reuses it.
 ### Uniqueness contract
 
 The caller owns uniqueness: one id per statement execution, never stored on a shared
-`SessionContext` config. The exec adds one backstop. Before it builds the transaction it loads the
-table from the catalog and refuses a supplied id that already appears in the
-`engine.operation-id` of any snapshot in that metadata, staged snapshots included. The refusal is
-`DataFusionError::External(Box<OperationIdReused>)` with `operation_id()` and `snapshot_id()`.
-Nothing is sent to the catalog. The data files the statement already wrote become orphans, as
-for any failed commit.
+`SessionContext` config. The exec adds a backstop in two places:
 
-Decision: the check runs once, against a fresh catalog load, and is not re-run on the
-transaction's refresh and retry path.
+1. Before it runs the input plan, it checks the plan-time table metadata. The commonest replay
+   (a stored id reused) refuses here without writing data files
+   (`test_supplied_id_already_in_history_is_refused` pins that the input never executes).
+2. Before it builds the transaction, it loads the table from the catalog and checks again.
+
+Each check refuses a supplied id that already appears in the `engine.operation-id` of any
+snapshot in that metadata, staged snapshots included. Nothing is sent to the catalog.
+
+Refusal shape (Critic S2-1, round 2): an `iceberg::Error` of kind `PreconditionFailed`, not
+retryable, wrapped in `DataFusionError::External`, with `OperationIdReused` (`operation_id()`,
+`snapshot_id()`) as its source. It carries NO `engine.operation-id` context, and
+`commit_operation_id` returns `None` for it. Reason: the marked snapshot always belongs to another
+statement. A resolver that maps "error carries id" to "search summaries" would find that snapshot
+and report an uncommitted statement as landed, and a classifier that treats a kind-less error as
+maybe-landed would do the same. A definite-failure kind and no id close both paths. The caller
+supplied the id, so it loses nothing. Round 1 returned a bare `OperationIdReused` and the reader
+returned its id; both are gone.
+
+When the id lands only after planning (a frozen plan), check 2 refuses and the data files the
+input already wrote become orphans, as for any failed commit.
+
+Decision: the fresh-load check runs once, and is not re-run on the transaction's refresh and
+retry path.
 
 - Not the plan-time table only. A plan frozen before statement S1 lands and executed after it
   sees no S1 snapshot in its plan-time metadata
@@ -107,8 +123,10 @@ transaction's refresh and retry path.
   attempts. That is two concurrent statements sharing an id. No client-side check closes that
   class: an in-flight statement with an unknown outcome can land after any check. The check
   exists for the sequential-replay bug (an id stored and reused), which the fresh load catches.
-- Cost: one extra `load_table` per execution, only when an id is supplied. The minted path does
-  no extra load.
+- Cost: one extra `load_table` per execution, only when an id is supplied. The plan-time check
+  reads metadata already in memory. The minted path does neither.
+- Not detected: an id on an expired snapshot, and an id whose earlier statement had an unknown
+  outcome and lands after the check. §8 says so.
 
 ## Symmetry sweep
 
@@ -151,19 +169,22 @@ from `commit.rs`), plus one core pin. The scripted catalog wraps the memory cata
 `LandThenLoseReply` applies the update and then answers `CommitStateUnknown`;
 `LoseRequest` answers `CommitStateUnknown` without applying; `LoseRequestTagged` does the same
 with `engine.operation-id = tagged-op` already on the error; `RejectFirstRetryable` answers a
-retryable `CatalogCommitConflicts` once and then applies. `blind_after_update` makes every later
+retryable `CatalogCommitConflicts` once and then applies; `RejectAlwaysRetryable` answers it every
+time. `blind_after_update` makes every later
 `load_table` fail, so the library status check stays unknown.
 
 | Pin | Proves |
 |---|---|
-| `test_append_lost_reply_unknown_error_carries_id_found_in_summary` | (i) Append: the update lands, the reply is lost, the status check cannot read; the error stays `CommitStateUnknown`, carries one minted UUID entry, the landed snapshot's summary holds that same id, one `update_table` call (no retry, no double append) |
+| `test_append_lost_reply_unknown_error_carries_id_found_in_summary` | (i) Append: the update lands, the reply is lost, the status check cannot read; the error stays top-level `External(iceberg::Error)` of kind `CommitStateUnknown`, not retryable, carries one minted UUID entry, the landed snapshot's summary holds that same id, one `update_table` call (no retry, no double append) |
 | `test_overwrite_lost_reply_unknown_error_carries_id_found_in_summary` | (i) the same for the Overwrite arm |
-| `test_append_still_unknown_outcome_error_carries_id` | (ii) the request never lands, the refresh finds it absent; the original unknown surfaces with the supplied id; table unchanged |
+| `test_append_still_unknown_outcome_error_carries_id` | (ii) the request never lands, the refresh finds it absent; the original unknown surfaces as top-level `External(iceberg::Error)`, not retryable, with the supplied id; table unchanged |
 | `test_supplied_id_is_stamped_and_carried_on_unknown_error` | (iii) the supplied id is the stamped id and the id on the error; a forged `engine.operation-id` in `snapshot_properties` stays out (SLICE 6 precedence) |
 | `test_supplied_id_is_stamped_on_success` | (iii) the supplied id is stamped on a successful commit (Overwrite arm) |
 | `test_catalog_tagged_id_is_not_added_twice` | PR #303 composition: a catalog error that already carries the id keeps exactly one entry |
-| `test_supplied_id_already_in_history_is_refused` | (iv) reuse of an id in history: `OperationIdReused` with the marking snapshot id, no `iceberg::Error` kind, metadata location and snapshot count unchanged; a different id then commits |
-| `test_supplied_id_landed_after_planning_is_refused` | (iv) the check reads a fresh load, not the plan-time table |
+| `test_supplied_id_already_in_history_is_refused` | (iv) reuse of an id in history: top-level `iceberg::Error` of kind `PreconditionFailed`, not retryable, `commit_operation_id` is `None`, `OperationIdReused` reachable as the source with the marking snapshot id, the input plan never executes (plan-time pre-check), metadata location and snapshot count unchanged; a different id then commits |
+| `test_supplied_id_landed_after_planning_is_refused` | (iv) the fresh-load check: the plan-time pre-check passes (input runs once), the fresh load refuses with the same shape and no id |
+| `test_retryable_commit_error_keeps_its_flag_and_carries_id` | a retryable rejection that outlasts the retry budget (4 sends) surfaces as top-level `External(iceberg::Error)` of kind `CatalogCommitConflicts`, `retryable()` still true, with the id |
+| `test_reuse_check_load_failure_carries_id_and_sends_nothing` | the fresh-load check cannot read the catalog: kind `Unexpected` unchanged, not retryable, id present, `update_table` never called |
 | `test_supplied_id_on_staged_snapshot_is_refused` | (iv) a staged (`stage_only`) snapshot that no ref points at still counts |
 | `test_no_supplied_id_mints_distinct_uuid_per_execution` | (v) no extension: two executions mint two distinct parseable UUIDs |
 | `test_supplied_id_survives_retryable_rejection_once` | (vi) a retryable rejection then success: two `update_table` calls, one snapshot, one stamp, the file once |
@@ -178,31 +199,57 @@ retryable `CatalogCommitConflicts` once and then applies. `blind_after_update` m
 
 Harness: copy backup, apply one string replacement (exit 3 and restore when the target does not
 occur exactly once), run, restore with plain `cp` plus `touch`, `cmp` against the backup.
-Population `cargo test -p iceberg-datafusion --lib -- --test-threads 8`: baseline 480 passed, 5
-ignored, at commit `a349f9adb`. Core population `cargo test -p iceberg --lib error::tests`:
-baseline 7 passed. After the sweep the restored tree ran 480 passed again.
+
+Round 1 at `a349f9adb` (population 480 passed, 5 ignored) is superseded by round 2 below, which
+re-runs the whole catalogue against the round-2 code (Critic findings S2-1, S2-2, S3-1, S4-1).
+
+Round 2 at `1d40c7841`. Population `cargo test -p iceberg-datafusion --lib -- --test-threads 8`:
+baseline 482 passed, 5 ignored; restored tree 482 passed. Core population
+`cargo test -p iceberg --lib error::tests`: baseline 7 passed; restored 7 passed.
 
 | # | Mutation | Result |
 |---|---|---|
-| M1 | `commit_error` drops `with_context` | 5 red out of 480: both lost-reply pins, still-unknown, supplied-on-unknown, SQL unknown |
-| M2 | the final `committed.map_err` uses `to_datafusion_error` | 5 red out of 480: the same five |
-| M3 | the exec ignores the `IcebergOperationId` extension | 11 red out of 480: every supplied-id pin |
-| M4 | the reuse check is removed | 3 red out of 480: the three refusal pins |
-| M5 | the check reads the plan-time `table`, not a fresh load | 1 red out of 480: `test_supplied_id_landed_after_planning_is_refused` |
-| M6 | the check reads only the current snapshot | 1 red out of 480: `test_supplied_id_on_staged_snapshot_is_refused` |
-| M7 | the check refuses any stamped snapshot, whatever its id | 1 red out of 480: `test_supplied_id_already_in_history_is_refused` |
-| M8 | `commit_operation_id` does not walk `source()` | 8 red out of 480 |
-| M8b | the walk stops after one level | 1 red out of 480: `test_commit_operation_id_reads_through_wrappers` |
-| M9 | the same-id de-duplication guard is `if false` | 1 red out of 480: `test_catalog_tagged_id_is_not_added_twice` |
-| M10 | `try_new` refuses only the empty string | 1 red out of 480: `test_operation_id_refuses_empty_and_whitespace` |
-| M11 | core `context_value` returns the last entry | 1 red out of 7 (core): `test_context_value_reads_first_entry_by_key` |
-| M12 | core `context_value` matches `!= key` | 7 red out of 480 (datafusion); 1 red out of 7 (core) |
-| M13 | the Append arm's `.apply(tx)` maps with `to_datafusion_error` | 0 red out of 480. Not load-bearing: `ApplyTransactionAction::apply` only pushes the action and returns `Ok`, so this site cannot fail today. It uses `commit_error` so a future fallible `apply` keeps the contract. The Overwrite `.apply` site is the same shape |
+| M1 | `commit_error` drops `with_context` | 7 red out of 482: both lost-reply pins, still-unknown, supplied-on-unknown, SQL unknown, retryable-flag, reuse-check load failure |
+| M2 | the final `committed.map_err` uses `to_datafusion_error` | 6 red out of 482: M1's set minus the load-failure pin |
+| M3 | the exec ignores the `IcebergOperationId` extension | 13 red out of 482: every supplied-id pin |
+| M4 | the fresh-load reuse check is removed | 1 red out of 482: `test_supplied_id_landed_after_planning_is_refused` (the pre-check now refuses the history and staged cases first) |
+| M5 | the fresh-load check reads the plan-time `table` | 1 red out of 482: `test_supplied_id_landed_after_planning_is_refused` |
+| M6 | the shared check reads only the current snapshot | 1 red out of 482: `test_supplied_id_on_staged_snapshot_is_refused` |
+| M7 | the shared check refuses any stamped snapshot, whatever its id | 1 red out of 482: `test_supplied_id_already_in_history_is_refused` |
+| M8 | `commit_operation_id` does not walk `source()` | 9 red out of 482 |
+| M8b | the walk stops after one level | 1 red out of 482: `test_commit_operation_id_reads_through_wrappers` |
+| M9 | the same-id de-duplication guard is `if false` | 1 red out of 482: `test_catalog_tagged_id_is_not_added_twice` |
+| M10 | `try_new` refuses only the empty string | 1 red out of 482: `test_operation_id_refuses_empty_and_whitespace` |
+| M11 | core `context_value` returns the last entry | 1 red out of 7 (core): `test_context_value_reads_first_entry_by_key`; 0 red out of 482 (datafusion), no datafusion error carries two entries |
+| M12 | core `context_value` matches `!= key` | 9 red out of 482 (datafusion); 1 red out of 7 (core) |
+| M13 | the Append arm's `.apply(tx)` maps with `to_datafusion_error` | 0 red out of 482. Not load-bearing: `ApplyTransactionAction::apply` only pushes the action and returns `Ok`, so this site cannot fail today. It uses `commit_error` so a future fallible `apply` keeps the contract. The Overwrite `.apply` site is the same shape |
+| MX1 | the fresh-load check's `load_table` error maps with `to_datafusion_error` | 1 red out of 482: `test_reuse_check_load_failure_carries_id_and_sends_nothing` |
+| MX2 | `commit_error` adds `.with_retryable(true)` | 4 red out of 482: both lost-reply pins, still-unknown, load failure |
+| MX3 | `commit_error` wraps its result in `DataFusionError::Context` | 5 red out of 482: both lost-reply pins, still-unknown, retryable-flag, load failure |
+| MP | the plan-time pre-check is removed | 1 red out of 482: `test_supplied_id_already_in_history_is_refused` (input executions 1, not 0) |
+| MR1 | the refusal carries `engine.operation-id` context | 2 red out of 482: both refusal pins that assert `commit_operation_id` is `None` |
+| MR2 | the refusal is retryable | 1 red out of 482: `test_supplied_id_already_in_history_is_refused` |
+| MR3 | the refusal kind is `CommitStateUnknown` | 2 red out of 482: `test_supplied_id_already_in_history_is_refused`, `test_supplied_id_landed_after_planning_is_refused` |
 
 Not mutated: the single id across the refresh loop. The id is a local computed once before
 `Transaction::new`; there is no per-attempt code in this unit to mutate. The core re-base guard
 (`sent_ids`) owns no-double-append and has its own pins (ICE-COMMIT-REBASE-DUP-1);
 the two `(vi)` pins observe it end to end.
+
+## Critic round 1 dispositions (all fixed in `1d40c7841`)
+
+- S2-1: refusal is `PreconditionFailed`, not retryable, `OperationIdReused` as source, no id
+  context; `commit_operation_id` returns `None` for it; §8 says it is a known failure.
+- S2-2: the External wrapper, top-level downcast and `retryable()` are pinned; a retryable case
+  added; MX2 and MX3 red.
+- S3-1: reuse-check load failure pinned; MX1 red.
+- S3-2: §8 narrowed to "errors from the commit step", names the id-less exceptions, says "any
+  snapshot in the table's current metadata", and names the expired-snapshot and late-landing
+  gaps.
+- S3-3: the core test moved above the R157 rationale doc comment.
+- S4-1: plan-time pre-check before `input_plan.execute` (about 3 lines plus a shared helper);
+  pinned by the input execution counter; MP red.
+- S4-2: §8 line on `DataFrame::collect` / `write_table` and `create_physical_plan`.
 
 ## Deferred and residue
 
@@ -211,7 +258,8 @@ the two `(vi)` pins observe it end to end.
   (uniqueness contract above).
 - `InsertOp::Replace` with a supplied id now does the reuse-check load before it returns
   `NotImplemented`. A load failure there surfaces instead of `NotImplemented`.
-- A refused statement leaves its written data files as orphans.
+- A statement refused by the fresh-load check (its id landed after planning) leaves its
+  written data files as orphans. The plan-time pre-check refuses before any file is written.
 - Docker-gated S5/S8 integration tests in `tests/integration_datafusion_test.rs` were not
   extended; they run unchanged.
 
@@ -219,8 +267,10 @@ the two `(vi)` pins observe it end to end.
 
 - `iceberg::Error::context_value(&self, key: &str) -> Option<&str>`.
 - `iceberg_datafusion::IcebergOperationId` (`try_new`, `as_str`), a `SessionConfig` extension.
-- `iceberg_datafusion::OperationIdReused` (`operation_id`, `snapshot_id`; `Display`, `Error`).
-- `iceberg_datafusion::commit_operation_id(&DataFusionError) -> Option<&str>`.
+- `iceberg_datafusion::OperationIdReused` (`operation_id`, `snapshot_id`; `Display`, `Error`),
+  reached as the source of the `PreconditionFailed` refusal.
+- `iceberg_datafusion::commit_operation_id(&DataFusionError) -> Option<&str>`; `None` for the
+  reuse refusal.
 - Behavior: every `IcebergCommitExec` commit error's `Display` now includes
   `context: { engine.operation-id: <id> }`. `kind()`, `retryable()` and the `External` wrapper
   are unchanged. No existing signature changes.
