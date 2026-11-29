@@ -50,7 +50,9 @@ No `Cargo.toml` changed. Every number below comes from a command run in this uni
 
 199 package names changed: 196 versions removed and 197 added (lock diff: 613 insertions, 617
 deletions). Phases: 138 raise, 7 group, 9 settle. Step 3 added one precise update
-(`clipboard-win`). Every new version is RePark's exact version except the two marked `no`:
+(`clipboard-win`). Each row lists every version of the package in the lock before and after, so a
+row that only adds a second major line (for example `base64` 0.23.1 next to 0.22.1) is visible.
+Every added version is RePark's exact version except the two marked `no`:
 
 - `clipboard-win` 5.4.2: step 3 fix for a yanked 5.4.1. It is Windows-only, reached through
   rustyline from datafusion-cli (`iceberg-playground`), and RePark has no `clipboard-win` at all.
@@ -61,12 +63,12 @@ deletions). Phases: 138 raise, 7 group, 9 settle. Step 3 added one precise updat
 The new lock has one package the old lock lacked (`utf_types` 1.0.0, also in RePark's lock).
 Three packages left it (`arrayref`, `pin-utils`, `tinyvec_macros`).
 
-| Package | Old | New | New matches RePark? |
+| Package | Before (all locked versions) | After (all locked versions) | Added versions are RePark's? |
 |---|---|---|---|
 | `aho-corasick` | 1.1.4 | 1.1.5 | yes |
 | `android_system_properties` | 0.1.5 | 0.1.6 | yes |
 | `arc-swap` | 1.9.2 | 1.9.3 | yes |
-| `arrayref` | 0.3.9 | (removed) | n/a |
+| `arrayref` | 0.3.9 | (not in lock) | n/a (removal only) |
 | `arrow` | 58.4.0 | 58.4.2 | yes |
 | `arrow-arith` | 58.4.0 | 58.4.2 | yes |
 | `arrow-array` | 58.4.0 | 58.4.2 | yes |
@@ -106,9 +108,9 @@ Three packages left it (`arrayref`, `pin-utils`, `tinyvec_macros`).
 | `aws-smithy-types` | 1.6.1 | 1.9.1 | yes |
 | `aws-smithy-xml` | 0.62.0 | 0.64.1 | yes |
 | `aws-types` | 1.5.0 | 1.7.0 | yes |
-| `base64` | (absent) | 0.23.1 | yes |
+| `base64` | 0.22.1 | 0.22.1, 0.23.1 | yes |
 | `bigdecimal` | 0.4.10 | 0.4.11 | yes |
-| `bitflags` | 2.13.1 | 2.13.2 | yes |
+| `bitflags` | 1.3.2, 2.13.1 | 1.3.2, 2.13.2 | yes |
 | `blake3` | 1.8.5 | 1.8.7 | yes |
 | `bon` | 3.9.3 | 3.10.3 | yes |
 | `bon-macros` | 3.9.3 | 3.10.3 | yes |
@@ -123,15 +125,15 @@ Three packages left it (`arrayref`, `pin-utils`, `tinyvec_macros`).
 | `compression-codecs` | 0.4.38 | 0.4.47 | yes |
 | `compression-core` | 0.4.32 | 0.4.34 | yes |
 | `console` | 0.16.4 | 0.16.6 | yes |
-| `cpufeatures` | 0.3.0 | 0.3.1 | yes |
+| `cpufeatures` | 0.2.17, 0.3.0 | 0.2.17, 0.3.1 | yes |
 | `crc32fast` | 1.5.0 | 1.5.4 | yes |
 | `crossbeam-channel` | 0.5.16 | 0.5.17 | yes |
 | `crossbeam-epoch` | 0.9.20 | 0.9.21 | yes |
 | `crossbeam-utils` | 0.8.22 | 0.8.23 | yes |
 | `ctutils` | 0.4.5 | 0.4.7 | yes |
-| `darling` | 0.23.0 | 0.24.1 | yes |
-| `darling_core` | 0.23.0 | 0.24.1 | yes |
-| `darling_macro` | 0.23.0 | 0.24.1 | yes |
+| `darling` | 0.20.11, 0.23.0 | 0.20.11, 0.24.1 | yes |
+| `darling_core` | 0.20.11, 0.23.0 | 0.20.11, 0.24.1 | yes |
+| `darling_macro` | 0.20.11, 0.23.0 | 0.20.11, 0.24.1 | yes |
 | `defmt` | 1.1.1 | 1.2.0 | yes |
 | `defmt-macros` | 1.1.1 | 1.2.0 | yes |
 | `defmt-parser` | 1.0.0 | 1.1.0 | yes |
@@ -152,8 +154,8 @@ Three packages left it (`arrayref`, `pin-utils`, `tinyvec_macros`).
 | `futures-task` | 0.3.33 | 0.3.34 | yes |
 | `futures-util` | 0.3.33 | 0.3.34 | yes |
 | `h2` | 0.4.18 | 0.4.20 | yes |
-| `http` | 0.2.12 | (removed) | n/a |
-| `http-body` | 0.4.6 | (removed) | n/a |
+| `http` | 0.2.12, 1.5.0 | 1.5.0 | n/a (removal only) |
+| `http-body` | 0.4.6, 1.1.0 | 1.1.0 | n/a (removal only) |
 | `http-body-util` | 0.1.4 | 0.1.5 | yes |
 | `hybrid-array` | 0.4.14 | 0.4.15 | yes |
 | `hyper` | 1.11.0 | 1.12.0 | yes |
@@ -166,7 +168,7 @@ Three packages left it (`arrayref`, `pin-utils`, `tinyvec_macros`).
 | `icu_properties` | 2.2.0 | 2.4.0 | yes |
 | `icu_properties_data` | 2.2.0 | 2.4.0 | yes |
 | `icu_provider` | 2.2.0 | 2.4.0 | yes |
-| `indexmap` | 2.14.0 | 2.14.2 | yes |
+| `indexmap` | 1.9.3, 2.14.0 | 1.9.3, 2.14.2 | yes |
 | `inventory` | 0.3.24 | 0.3.25 | yes |
 | `ipnet` | 2.12.0 | 2.12.2 | yes |
 | `jiff` | 0.2.35 | 0.2.38 | yes |
@@ -183,17 +185,17 @@ Three packages left it (`arrayref`, `pin-utils`, `tinyvec_macros`).
 | `litemap` | 0.8.2 | 0.8.3 | yes |
 | `log` | 0.4.33 | 0.4.35 | yes |
 | `lru-slab` | 0.1.2 | 0.1.3 | yes |
-| `miniz_oxide` | (absent) | 0.9.1 | yes |
+| `miniz_oxide` | 0.8.9 | 0.8.9, 0.9.1 | yes |
 | `mio` | 1.2.2 | 1.2.4 | yes |
 | `moka` | 0.12.15 | 0.12.16 | yes |
 | `num-integer` | 0.1.46 | 0.1.47 | yes |
 | `openssl-probe` | 0.2.1 | 0.2.2 | yes |
-| `ordered-float` | (absent) | 3.9.2 | yes |
+| `ordered-float` | 2.10.1, 4.6.0 | 2.10.1, 3.9.2, 4.6.0 | yes |
 | `parquet` | 58.4.0 | 58.4.2 | yes |
 | `parquet-variant` | 58.4.0 | 58.4.2 | yes |
 | `parquet-variant-compute` | 58.4.0 | 58.4.2 | yes |
 | `parquet-variant-json` | 58.4.0 | 58.4.2 | yes |
-| `pin-utils` | 0.1.0 | (removed) | n/a |
+| `pin-utils` | 0.1.0 | (not in lock) | n/a (removal only) |
 | `pkg-config` | 0.3.33 | 0.3.34 | yes |
 | `portable-atomic` | 1.14.0 | 1.15.0 | yes |
 | `portable-atomic-util` | 0.2.7 | 0.2.8 | yes |
@@ -204,8 +206,8 @@ Three packages left it (`arrayref`, `pin-utils`, `tinyvec_macros`).
 | `quinn` | 0.11.11 | 0.11.12 | yes |
 | `quinn-proto` | 0.11.18 | 0.11.19 | yes |
 | `quinn-udp` | 0.5.15 | 0.5.16 | yes |
-| `rand` | 0.10.2, 0.8.7 | 0.10.3, 0.8.8 | yes |
-| `redox_syscall` | 0.9.1 | 0.9.5 | no |
+| `rand` | 0.8.7, 0.9.5, 0.10.2 | 0.8.8, 0.9.5, 0.10.3 | yes |
+| `redox_syscall` | 0.5.18, 0.9.1 | 0.5.18, 0.9.5 | no |
 | `ref-cast` | 1.0.26 | 1.0.27 | yes |
 | `ref-cast-impl` | 1.0.26 | 1.0.27 | yes |
 | `regex-automata` | 0.4.16 | 0.4.18 | yes |
@@ -213,32 +215,32 @@ Three packages left it (`arrayref`, `pin-utils`, `tinyvec_macros`).
 | `rustix` | 1.1.4 | 1.1.6 | yes |
 | `rustls-native-certs` | 0.8.4 | 0.8.5 | yes |
 | `schannel` | 0.1.29 | 0.1.30 | yes |
-| `schemars` | 1.2.2 | 1.2.3 | yes |
+| `schemars` | 0.9.0, 1.2.2 | 0.9.0, 1.2.3 | yes |
 | `serde_json` | 1.0.151 | 1.0.154 | yes |
 | `serde_with` | 3.21.0 | 3.24.0 | yes |
 | `serde_with_macros` | 3.21.0 | 3.24.0 | yes |
-| `sha2` | 0.11.0 | 0.11.1 | yes |
+| `sha2` | 0.10.9, 0.11.0 | 0.10.9, 0.11.1 | yes |
 | `siphasher` | 1.0.3 | 1.0.4 | yes |
 | `smallvec` | 1.15.2 | 1.16.4 | yes |
 | `stacker` | 0.1.24 | 0.1.25 | yes |
-| `syn` | 3.0.3 | 3.0.9 | yes |
+| `syn` | 2.0.119, 3.0.3 | 2.0.119, 3.0.9 | yes |
 | `synstructure` | 0.13.2 | 0.14.0 | yes |
-| `thiserror` | 2.0.19 | 2.0.21 | yes |
-| `thiserror-impl` | 2.0.19 | 2.0.21 | yes |
+| `thiserror` | 1.0.69, 2.0.19 | 1.0.69, 2.0.21 | yes |
+| `thiserror-impl` | 1.0.69, 2.0.19 | 1.0.69, 2.0.21 | yes |
 | `thrift` | 0.17.0 | 0.23.0 | yes |
 | `tinystr` | 0.8.3 | 0.8.5 | yes |
 | `tinyvec` | 1.12.0 | 1.13.3 | yes |
-| `tinyvec_macros` | 0.1.1 | (removed) | n/a |
+| `tinyvec_macros` | 0.1.1 | (not in lock) | n/a (removal only) |
 | `tokio-rustls` | 0.26.4 | 0.26.6 | yes |
 | `tokio-util` | 0.7.19 | 0.7.20 | yes |
 | `twox-hash` | 2.1.3 | 2.1.5 | yes |
 | `unicode-ident` | 1.0.24 | 1.0.27 | yes |
 | `unicode-normalization` | 0.1.25 | 0.1.26 | yes |
 | `unicode-properties` | 0.1.4 | 0.1.5 | yes |
-| `unicode-width` | 0.2.2 | 0.2.3 | yes |
+| `unicode-width` | 0.1.14, 0.2.2 | 0.1.14, 0.2.3 | yes |
 | `url` | 2.5.8 | 2.5.9 | yes |
 | `utf8_iter` | 1.0.4 | 1.1.0 | yes |
-| `utf_types` | (absent) | 1.0.0 | yes |
+| `utf_types` | (not in lock) | 1.0.0 | yes |
 | `uuid` | 1.24.0 | 1.29.0 | yes |
 | `want` | 0.3.1 | 0.3.2 | yes |
 | `wasm-bindgen` | 0.2.126 | 0.2.130 | yes |
@@ -247,7 +249,7 @@ Three packages left it (`arrayref`, `pin-utils`, `tinyvec_macros`).
 | `wasm-bindgen-macro-support` | 0.2.126 | 0.2.130 | yes |
 | `wasm-bindgen-shared` | 0.2.126 | 0.2.130 | yes |
 | `web-sys` | 0.3.103 | 0.3.107 | yes |
-| `webpki-roots` | 1.0.10 | 1.0.11 | yes |
+| `webpki-roots` | 0.26.11, 1.0.10 | 0.26.11, 1.0.11 | yes |
 | `writeable` | 0.6.3 | 0.6.4 | yes |
 | `yoke` | 0.8.3 | 0.8.4 | yes |
 | `yoke-derive` | 0.8.2 | 0.8.4 | yes |
@@ -390,9 +392,28 @@ None of these is required for this lock-only change.
   (RUSTSEC-2026-0595). The fork never configures Parquet encryption: `grep` for
   `FileEncryptionProperties` / `with_file_encryption` finds nothing in `crates/`. The fork's own
   writers are unaffected.
-- `url` 2.5.9 changes `Url::origin()` for `blob:` URLs. The fork never calls `.origin()`.
-- `thrift` 0.17.0 -> 0.23.0 is used only by `parquet` (footer metadata decode). The HMS catalog
-  uses `volo-thrift`, not the `thrift` crate.
+- `url` 2.5.9 changes more than `Url::origin()` (RUSTSEC-2026-0592). It also changes the
+  **path percent-encode set**. In url 2.5.8, `src/parser.rs` defined `PATH` as `FRAGMENT` plus `#`,
+  `?`, `{` and `}`. In 2.5.9 it is `QUERY` plus `?`, `^`, `` ` ``, `{` and `}`. The net effect is
+  that `^` in a path is now encoded as `%5E`. I checked this by diffing the two registry sources.
+  That does reach fork code. `crates/storage/opendal/src/azdls.rs:313` stores `url.path()` (the
+  *encoded* path), and `azdls_resolve` (`azdls.rs:122-123`) then cuts the relative path off the
+  *raw* string, using the encoded path's length. Every encoded character makes the cut start
+  earlier. The Critic reproduced it with a temporary test on
+  `abfss://myfs@myaccount.dfs.core.windows.net/dir^x/file.parquet`: at url 2.5.9 the relative path
+  comes out as `et/dir^x/file.parquet`, and at url 2.5.8 the same test passes. A space in the path
+  gives the wrong result at both versions, so the defect predates this refresh, and url 2.5.9 adds
+  `^` to the characters that trigger it. url stays at 2.5.9: RePark already ships it, and going
+  back would bring back RUSTSEC-2026-0592. The fix is its own unit, see "Found, not fixed".
+  The fork never calls `.origin()`, so the advisory's own change does not reach it.
+- `thrift` 0.17.0 -> 0.23.0 does not reach the fork's Parquet read/write paths. In parquet 58.4.2,
+  the footer and page-header encode and decode go through parquet's own thrift implementation
+  (`parquet::file::metadata::thrift`, the internal `parquet_thrift` module). The `thrift` crate is
+  imported only by the deprecated `parquet::format` module (`src/format.rs`, due for removal in
+  59.0.0), by `src/thrift.rs` (the `TCompact*` protocol re-exports), by the
+  `From<thrift::Error>` impl in `src/errors.rs`, and by the `parquet-layout` bin. The fork uses none of
+  `parquet::format`, `parquet::thrift` or `TCompact*`: `grep` over `crates/` finds nothing. The HMS
+  catalog uses `volo-thrift`, not the `thrift` crate.
 - `zstd-sys` stays on the bundled zstd C library 1.5.7. Without the settle phase it would have
   drifted to 2.2.0 (zstd 1.6.0), a version RePark does not ship.
 - `aws-sdk-glue` 1.158.0 -> 1.182.0 and `aws-sdk-s3tables` 1.62.0 -> 1.76.0 are RePark's versions.
@@ -439,13 +460,26 @@ because no REST server answers. The failing-test names match exactly between the
 skip is not a pass: these targets still need a `make test` run with Docker before anyone claims
 the new lock is green for the service-bound suites.
 
-### Unrelated pre-existing finding (not fixed)
+### Found, not fixed
 
-Running the `iceberg` lib tests creates an untracked `crates/iceberg/s3:/interop-bucket/...`
-directory tree (`manage_snapshots`, `update_partition_spec`, `update_schema`). Interop-fixture
-tests appear to commit against the local filesystem with `s3://interop-bucket/...` metadata
-locations. It happens at both locks. I removed it after the runs and did not commit it. It is
-worth a separate unit (a test writes outside its temp dir).
+1. **AzDLS relative path is cut from the raw string using the encoded path's length
+   (`crates/storage/opendal/src/azdls.rs:122-123`, fed by `url.path()` at `:313`).** Any character
+   that `url` percent-encodes in a path shifts the cut. The relative path loses leading characters
+   and picks up the end of the host instead: the Critic's case returned `et/dir^x/file.parquet`.
+   It predates this refresh (a space fails at both locks). **Added by this refresh:** url 2.5.9
+   puts `^` in the path encode set, so `^` in an `abfs[s]://` or `wasb[s]://` path now fails
+   too, where it worked at url 2.5.8. Likely fix: derive the relative path from the raw string
+   after the authority, the way `s3_relative_path` (`crates/storage/opendal/src/s3.rs:168`)
+   does through `scheme_relative_path`, rather than from the length of `url.path()`. That needs a
+   regression test with `^`, a space and a `%`-escape in the path. Java parity is NOT claimed:
+   nobody checked Java's `ADLSLocation` against bytecode. Scope: its own unit. Not fixed here.
+
+2. **Lib tests leave a tree under the crate directory (pre-existing).** Running the `iceberg`
+   lib tests creates an untracked `crates/iceberg/s3:/interop-bucket/...` directory tree
+   (`manage_snapshots`, `update_partition_spec`, `update_schema`). The interop-fixture tests
+   appear to commit against the local filesystem with `s3://interop-bucket/...` metadata
+   locations. It happens at both locks. I removed it after the runs and did not commit it. It is
+   worth a separate unit, because a test writes outside its temp dir.
 
 ## CI job: `.github/workflows/consumer_lock.yml` (separate commit, droppable)
 
@@ -506,10 +540,13 @@ runner, and I could not run GitHub Actions here.
 
 ## Files touched
 
-- Commit 1 (lock refresh): `Cargo.lock`, this ledger, and `.typos.toml`. The `.typos.toml`
-  change adds two crate names, `flate` (from `flate2`) and `writeable`, which `typos` flagged in
-  the changed-package table. It is outside the planned file list, and the owner can drop it
-  together with those two table rows instead.
-- Commit 2 (CI job, droppable on its own): `.github/workflows/consumer_lock.yml`,
-  `scripts/align_lock_to_consumer.py`.
+- Lock side: `Cargo.lock`, this ledger, and `.typos.toml`. In `.typos.toml`, `typos` flagged two
+  crate names in the changed-package table, `flate2` and `writeable`. The first round
+  allowed both words repo-wide. The second round replaces that with one `extend-ignore-re`, which
+  only skips the two names when they appear exactly as `` `flate2` `` or `` `writeable` `` in
+  backticks. A bare `writeable` anywhere still fails `typos`.
+- CI side, droppable on its own: `.github/workflows/consumer_lock.yml`,
+  `scripts/align_lock_to_consumer.py`, `scripts/align_lock_to_consumer_test.py`, the Makefile target
+  `check-lock-align-script` (part of `make check`), and the matching `AGENTS.md` lines (the
+  workflow list and the `make check` description).
 - No `Cargo.toml` changed.
