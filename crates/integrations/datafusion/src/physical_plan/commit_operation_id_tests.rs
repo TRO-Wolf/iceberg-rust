@@ -560,6 +560,7 @@ async fn test_supplied_id_landed_after_planning_is_refused() -> TestResult {
         top_level_iceberg_error(&error).kind(),
         ErrorKind::PreconditionFailed
     );
+    assert!(!top_level_iceberg_error(&error).retryable());
     assert_eq!(commit_operation_id(&error), None);
     let refusal = reused(&error).expect("the refusal source is OperationIdReused");
     assert_eq!(
