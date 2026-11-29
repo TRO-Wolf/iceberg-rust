@@ -1,0 +1,88 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Consumer lock
+
+on:
+  schedule:
+    - cron: '29 5 * * 3'
+  workflow_dispatch:
+    inputs:
+      consumer_ref:
+        description: "RePark ref whose Cargo.lock the fork lock is aligned to"
+        required: false
+        default: main
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  consumer-lock-tests:
+    name: Core and DataFusion lib tests at the consumer's resolved versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CONSUMER_REPO: TRO-Wolf/repark
+      CONSUMER_REF: ${{ inputs.consumer_ref || 'main' }}
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+                      /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Setup Rust toolchain
+        uses: ./.github/actions/setup-builder
+
+      - name: Fetch the consumer lockfile
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/consumer.Cargo.lock" \
+            "https://raw.githubusercontent.com/${CONSUMER_REPO}/${CONSUMER_REF}/Cargo.lock"
+
+      - name: Align shared packages to the consumer lockfile
+        shell: bash
+        run: |
+          python3 -I scripts/align_lock_to_consumer.py \
+            --consumer-lock "$RUNNER_TEMP/consumer.Cargo.lock" \
+            --report "$RUNNER_TEMP/align-report.json" | tee "$RUNNER_TEMP/align.log"
+          {
+            echo "### Lock alignment to ${CONSUMER_REPO}@${CONSUMER_REF}"
+            echo '```'
+            grep -E '^(SUMMARY|REFUSED|OFF-CONSUMER)' "$RUNNER_TEMP/align.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          git diff --stat -- Cargo.lock
+
+      - name: Cache Rust artifacts
+        uses: swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: consumer-lock
+
+      - name: Core lib tests
+        run: cargo test --locked -p iceberg --lib --no-fail-fast
+
+      - name: DataFusion lib tests
+        run: cargo test --locked -p iceberg-datafusion --lib --no-fail-fast
