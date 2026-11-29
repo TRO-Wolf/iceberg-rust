@@ -70,4 +70,5 @@ ignore = [
   # quick-xml: quadratic runtime on duplicate start-tag attribute names — same exposure, same
   # >= 0.41.0 patch floor, same reason to stay.
   "RUSTSEC-2026-0194",
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained: no CVE and no fixed release exist, chrono is a direct workspace dependency and arrow depends on it; revisit on a chrono CVE or an arrow move to a successor crate" },
 ]
