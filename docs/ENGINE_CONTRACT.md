@@ -395,6 +395,27 @@ partition, …)` — so a Java-written file can never claim a spec the table doe
   (b) the prior manual recipe still applies: reload later, scan recent snapshot summaries for a
   unique `engine.operation-id` stamp BEFORE re-running, and never delete the files a failed
   attempt wrote until the commit is confirmed truly absent.
+- **The INSERT operation id (`IcebergCommitExec`, since 2026-11-29).** Every INSERT INTO and
+  INSERT OVERWRITE commit stamps one `engine.operation-id` into its snapshot summary. One
+  statement execution has one id, also across the transaction's refresh and re-apply loop.
+  - **Read it from the error.** Every commit error from the exec is the original
+    `iceberg::Error` in `DataFusionError::External`, with the same `kind()` and `retryable()`,
+    plus the id as context. `iceberg_datafusion::commit_operation_id(&err)` returns the id
+    through any DataFusion wrapper (`Context`, `Shared`). On the downcast error,
+    `iceberg::Error::context_value("engine.operation-id")` returns the same value.
+  - **Or supply it before execution.** Put `IcebergOperationId::try_new(id)?` as a
+    `SessionConfig` extension on the `TaskContext` that executes the statement:
+    `TaskContext::from(&ctx.state()).with_session_config(ctx.copied_config().with_extension(Arc::new(id)))`.
+    The caller then knows the id even when the stream is dropped after the request is sent and
+    no error comes back. Without the extension the exec mints a UUID, as before.
+    `snapshot_properties` cannot set the id.
+  - **One id marks one commit.** The caller owns uniqueness. Mint a new id for every statement
+    execution on a per-execution `TaskContext`. Never put it on a shared `SessionContext`
+    config. A reused id makes a resolver attribute one statement's snapshot to another.
+    Before it commits, the exec reloads the table and refuses a supplied id that any snapshot
+    summary already carries, staged snapshots included, with `OperationIdReused`. Nothing is
+    committed. The check cannot see a statement with the same id that is still in flight.
+  - **DELETE and UPDATE stamp no id.** Their unknown outcomes have no marker to search for.
 - S3 Tables runs **service-side maintenance** (compaction, snapshot expiry) that commits
   concurrently with the engine — treat `CommitFailed` requirement mismatches as routine there,
   and expect `validate_data_files_exist` trips when service compaction rewrites files referenced

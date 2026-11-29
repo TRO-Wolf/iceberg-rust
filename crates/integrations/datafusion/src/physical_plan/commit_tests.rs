@@ -43,14 +43,14 @@ use crate::table::IcebergTableProvider;
 
 // A mock execution plan that returns record batches with serialized data files
 #[derive(Debug)]
-struct MockWriteExec {
+pub(crate) struct MockWriteExec {
     schema: Arc<ArrowSchema>,
     data_files_json: Vec<String>,
     plan_properties: Arc<PlanProperties>,
 }
 
 impl MockWriteExec {
-    fn new(data_files_json: Vec<String>) -> Self {
+    pub(crate) fn new(data_files_json: Vec<String>) -> Self {
         let schema = Arc::new(ArrowSchema::new(vec![
             Field::new(DATA_FILES_COL_NAME, DataType::Utf8, false),
             Field::new(WRITE_PARTITION_INDEX_COL_NAME, DataType::UInt64, false),

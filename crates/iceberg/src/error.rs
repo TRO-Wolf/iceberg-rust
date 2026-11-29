@@ -369,6 +369,14 @@ impl Error {
     pub fn message(&self) -> &str {
         self.message.as_str()
     }
+
+    /// Return the value of the first context entry named `key`.
+    pub fn context_value(&self, key: &str) -> Option<&str> {
+        self.context
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 macro_rules! define_from_err {
@@ -571,6 +579,19 @@ Source: networking error
     /// GAP_MATRIX row R157). Pins that `CommitStateUnknown` survives `with_context` +
     /// `with_retryable` + `with_source`, and that the source chain stays reachable through
     /// `std::error::Error::source()`.
+    #[test]
+    fn test_context_value_reads_first_entry_by_key() {
+        let error = Error::new(ErrorKind::CommitStateUnknown, "commit outcome unknown")
+            .with_context("table", "ns.t")
+            .with_context("engine.operation-id", "op-1")
+            .with_context("engine.operation-id", "op-2");
+
+        assert_eq!(error.context_value("engine.operation-id"), Some("op-1"));
+        assert_eq!(error.context_value("table"), Some("ns.t"));
+        assert_eq!(error.context_value("absent"), None);
+        assert_eq!(error.kind(), ErrorKind::CommitStateUnknown);
+    }
+
     #[test]
     fn test_commit_state_unknown_kind_survives_wrapping() {
         let inner = anyhow!("connection reset by peer mid-response");
