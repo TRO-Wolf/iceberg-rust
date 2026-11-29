@@ -38,7 +38,10 @@ No `Cargo.toml` changed. Every number below comes from a command run in this uni
    - **group**: one joint `cargo update -p a@x -p b@y ...` over the same-bucket refusals that
      are left. These are lockstep families that pin each other with `=` (the wasm-bindgen
      family). A single `--precise` cannot move one member without the others, and cargo forbids
-     `--precise` together with `--recursive`.
+     `--precise` together with `--recursive`. A joint update picks the latest release, so the
+     phase then checks every member against the consumer's exact version. If any member cannot
+     land there, it restores the lock and reports `GROUP-UNREACHED`. In this refresh, RePark's
+     0.2.130 / 0.3.107 were also the latest releases, so the group landed exactly.
    - **settle**: when an update dragged a dependency past RePark's version (cargo picks the
      latest compatible version for a dependency it has to move), the dependency is moved back down
      to RePark's exact version. It is never moved below the fork's original version.
@@ -481,62 +484,129 @@ the new lock is green for the service-bound suites.
    locations. It happens at both locks. I removed it after the runs and did not commit it. It is
    worth a separate unit, because a test writes outside its temp dir.
 
-## CI job: `.github/workflows/consumer_lock.yml` (separate commit, droppable)
+## CI job: `.github/workflows/consumer_lock.yml` (separate commits, droppable)
 
-**Design (a): align to RePark main's `Cargo.lock`**, fetched from
-`raw.githubusercontent.com/TRO-Wolf/repark/<ref>/Cargo.lock` (public, no token). The
-`workflow_dispatch` input `consumer_ref` defaults to `main`. Why (a) over (b) (`cargo update` to
-latest compatible):
+**Design (a): align to the consumer's `Cargo.lock`.** Why (a) over (b) (`cargo update` to the
+latest compatible versions): (a) tests what RePark actually builds against the fork, while (b)
+tests whatever crates.io serves that day, which neither project resolves. A failure under (b)
+would say nothing about production.
 
-- (a) tests what production ships. RePark's lock is the dependency set RePark builds against
-  the fork. (b) tests whatever crates.io has that day, which neither the fork nor RePark resolves,
-  so a (b) failure would not mean anything about production.
-- (a) is robust to RePark resolving versions the fork's manifests cannot accept. Each package is
-  a separate `cargo update --precise`. A refusal is logged as `REFUSED` / `STILL-REFUSED` and
-  listed in the step summary, and it never fails the job (the script exits 0 after any number of
-  refusals). Only a failed fetch, an unparsable lock or a failed test fails the job.
-- (a) also catches drift the other way. When RePark repins to a newer fork rev or bumps its own
-  lock, the next weekly run tests the fork's current main against it.
+**Triggers:** a weekly cron `29 5 * * 3` (Wednesday; clear of audit/stale at 00:00 daily, codeql
+on Monday at 04:16 and interop on Saturday at 06:43), `workflow_dispatch` with an optional
+`consumer_ref` (default `main`), and `pull_request` limited to `paths:` the script, its tests and
+the workflow, so an edit to any of them runs the job before merge.
 
-Job: ubuntu-latest, pinned action SHAs copied from `ci.yml` (`actions/checkout@de0fac2e...`,
-`swatinem/rust-cache@e18b4977...`), `permissions: contents: read`, `persist-credentials: false`,
-weekly cron `29 5 * * 3` (Wednesday; clear of audit/stale 00:00 daily, codeql Monday 04:16 and
-interop Saturday 06:43), plus `workflow_dispatch`, and `timeout-minutes: 120`. Tests:
-`cargo test --locked -p iceberg --lib` and `cargo test --locked -p iceberg-datafusion --lib`, with
-no Docker and no protoc. `--locked` makes the tests fail if the aligned lock is inconsistent.
-`rust-cache` runs after alignment, so its key follows the aligned lock.
+**Settings:** ubuntu-latest, action SHAs pinned as in `ci.yml`, `permissions: contents: read`,
+`persist-credentials: false`, `timeout-minutes: 120`. No Docker and no protoc.
 
-### Local dry run of the job's script logic (2026-11-29)
+**Steps, in order:**
 
-I ran it in a clean `git archive HEAD` copy with the workflow's own commands: `curl` of
-`TRO-Wolf/repark/main/Cargo.lock`, then
-`python3 -I scripts/align_lock_to_consumer.py --consumer-lock ... --report ...`, then
-`cargo metadata --locked`:
+1. `python3 -B -m unittest scripts/align_lock_to_consumer_test.py`.
+2. Validate `consumer_ref`. It must match `^[A-Za-z0-9][A-Za-z0-9._/-]*$`, contain no `..`, and
+   have no trailing `/`, so `../../other/repo/main` is rejected.
+3. Resolve the ref to a 40-hex commit SHA through `api.github.com/repos/TRO-Wolf/repark/commits/<ref>`
+   (`Accept: application/vnd.github.sha`, `github.token`). Fetch the lock from
+   `raw.githubusercontent.com` at that SHA, and write the SHA to the step summary and to
+   `GITHUB_ENV`. A red run can then be reproduced against the same lock.
+4. Run `scripts/align_lock_to_consumer.py`. Its exit status is the step's status. The step
+   summary contains only the final-state lines: `SUMMARY`, `ERROR`, `GROUP-UNREACHED`,
+   `STILL-REFUSED`, `OFF-CONSUMER`, `FORK-AHEAD` and `FORK-ONLY`. The transient `REFUSED` lines
+   (84 in the dry run) stay in the log.
+5. `rust-cache`, keyed after alignment.
+6. `cargo test --locked -p iceberg --lib`. Then `cargo test --locked -p iceberg-datafusion --lib`,
+   which runs `if: !cancelled() && steps.align.outcome == 'success'`. It also runs when the core
+   tests fail, but never on an unaligned lock.
+
+**What fails the job, and what does not**
+
+| Condition | Script output | Job |
+|---|---|---|
+| A cargo failure that is not a resolver conflict (index outage, network, bad spec) | `ERROR cargo update ... failed without a resolver conflict`, exit 2 | red |
+| A consumer lock with no registry package shared with the fork (including an empty lock) | `ERROR the consumer lock shares no registry packages with the fork lock`, exit 2 | red |
+| Raise phase still moving after 32 passes | `ERROR raise phase still moving after 32 passes`, exit 2 | red |
+| Fetch failure, a ref that fails validation, or a ref that does not resolve to a SHA | curl / step error | red |
+| A resolver conflict on a cross-bucket move (a manifest pins the old major) | `STILL-REFUSED <name> <fork version> (consumer <version>)` | green, listed |
+| The consumer is lower than the fork in the same bucket | `FORK-AHEAD <name> <fork> (consumer <version>)` | green, listed |
+| The fork has a major line the consumer lacks, and the consumer has nothing newer | `FORK-ONLY ...` | green, listed |
+| The script moved a package to a version the consumer lacks (dragged in collaterally, nothing to settle on) | `OFF-CONSUMER ...` | green, listed |
+| A lockstep family whose joint update cannot land on the consumer's exact versions | lock restored, `GROUP-UNREACHED ...`, then `STILL-REFUSED` per member, never `ALIGNED` | green, listed |
+| A failing lib test at the aligned lock | cargo test | red |
+
+The script's final report checks every version of every shared package against the consumer
+lock and puts it in exactly one of: matched, still_refused, off_consumer, fork_ahead, fork_only.
+It does not repeat the refusals logged along the way, so a refusal that later resolved itself
+(for example the `icu_*` crates, moved through their parent) is not reported as final.
+
+### Script tests (`make check-lock-align-script`, part of `make check`)
+
+There are 22 unittest cases. The subprocess cases run the real script with a stub `cargo` on
+`PATH`. The stub edits a minimal `Cargo.lock` according to a scenario: a forced failure,
+resolver conflicts, collateral moves, and the result of a joint update. The remaining cases call
+`compat_bucket`, `version_key`, `pick_target`, `settle_target`, `classify` and the raise-loop
+bound directly. New script: `Ran 22 tests ... OK`.
+
+I also ran the 11 subprocess cases against the round-1 script (`afa9b9117`), in a scratch copy of
+the test file whose pure-function imports were stubbed out because those functions do not exist
+there. 7 fail:
+
+| Case | Round-1 script | New script |
+|---|---|---|
+| cargo exits 101 without a resolver conflict | exit 0, `REFUSED ... failed to query replaced source registry` | exit 2, `ERROR` |
+| consumer lock with no `[[package]]` | exit 0, `SUMMARY aligned=0 refused=0` | exit 2 |
+| consumer shares no registry package | exit 0 | exit 2 |
+| consumer below the fork (`serde_json` 1.0.140 vs 1.0.154, `url` 2.5.4 vs 2.5.9) | silent | `FORK-AHEAD` for both |
+| group overshoot (consumer wasm-bindgen 0.2.128 / js-sys 0.3.105, latest release 0.2.130 / 0.3.107) | `ALIGNED [group] ... -> 0.2.130`, then OFF-CONSUMER, exit 0 | lock restored, `GROUP-UNREACHED`, `STILL-REFUSED` for both, no `ALIGNED` |
+| transient refusal (child refused, then moved by its parent) | no final-state classification | `matched=2`, no `STILL-REFUSED` |
+| cross-bucket conflict | `STILL-REFUSED thrift 0.17.0 -> 0.23.0` (old format) | `STILL-REFUSED thrift 0.17.0 (consumer 0.23.0)` |
+
+The last two red rows come from the new report format, not from a behaviour change.
+
+Separately, I ran four scratch mutants of the new script against the full suite. Each one makes
+at least one test fail:
+
+- dropping the group-restore line
+- treating every cargo failure as a conflict
+- skipping the shared-package check
+- classifying fork-ahead as matched
+
+### Local dry run of the job's commands against RePark `862d7155a` (2026-11-29, round 2)
+
+I ran the job's commands in a clean `git archive HEAD` copy of this branch. RePark `main`
+currently resolves to `862d7155afd0f3968a57d4c588e614a1cfcabcf9`. The run did ref validation,
+SHA resolution through the API (unauthenticated locally), the fetch at that SHA (byte-identical
+to the copy this ledger used), the script, and the summary grep. I ran it twice: once from the
+pre-refresh lock (`b6e578dc4`) and once from this branch's lock.
+
+From the `b6e578dc4` lock (exit 0, 333 s):
 
 ```
-align exit 0
-metadata --locked ok
-real    6m9.774s
-consumer lock identical to 862d7155a   (RePark main == 862d7155afd0, 2026-11-28T01:45:38Z)
-OFF-CONSUMER redox_syscall 0.9.5 (was ['0.5.18', '0.9.1'])
-STILL-REFUSED ordered-float 2.10.1 -> 4.6.0
-STILL-REFUSED socket2 0.5.10 -> 0.6.5
-STILL-REFUSED unicode-width 0.1.14 -> 0.2.3
-STILL-REFUSED wasite 0.1.0 -> 1.0.2
-STILL-REFUSED webpki-roots 0.26.11 -> 1.0.11
-STILL-REFUSED whoami 1.6.1 -> 2.1.3
-STILL-REFUSED windows-sys 0.48.0 -> 0.61.2
-STILL-REFUSED windows-targets 0.48.5 -> 0.52.6
-STILL-REFUSED windows_{aarch64_gnullvm,aarch64_msvc,i686_gnu,i686_msvc,x86_64_gnu,x86_64_gnullvm,x86_64_msvc} 0.48.5 -> 0.52.6
-SUMMARY  aligned=154 refused=15 off_consumer=1
+STILL-REFUSED ordered-float 2.10.1 (consumer 4.6.0)
+STILL-REFUSED socket2 0.5.10 (consumer 0.6.5)
+STILL-REFUSED unicode-width 0.1.14 (consumer 0.2.3)
+STILL-REFUSED wasite 0.1.0 (consumer 1.0.2)
+STILL-REFUSED webpki-roots 0.26.11 (consumer 1.0.11)
+STILL-REFUSED whoami 1.6.1 (consumer 2.1.3)
+STILL-REFUSED windows-sys 0.48.0 (consumer 0.61.2)
+STILL-REFUSED windows-targets 0.48.5 (consumer 0.52.6)
+STILL-REFUSED windows_{aarch64_gnullvm,aarch64_msvc,i686_gnu,i686_msvc,x86_64_gnu,x86_64_gnullvm,x86_64_msvc} 0.48.5 (consumer 0.52.6)
+OFF-CONSUMER redox_syscall 0.9.5 (consumer ['0.5.18'])
+FORK-ONLY integer-encoding 4.1.0 / strum_macros 0.28.0 / toml_datetime 1.1.1 / toml_edit 0.25.13 / winnow 1.0.4
+SUMMARY  aligned=154 matched=541 still_refused=15 off_consumer=1 fork_ahead=0 fork_only=5
+cargo metadata --locked ok
 ```
 
-The dry-run lock is byte-identical to this branch's `Cargo.lock` except `clipboard-win` (5.4.1
-there, 5.4.2 here, the step 3 fix the job does not apply). So the job's test step would run the
-exact versions this ledger's new-lock test row ran: `iceberg` lib 4690 passed, `iceberg-datafusion`
-lib 464 passed. The alignment took about 6 minutes locally on a warm index, and about 25 minutes
-for the first run while the machine was under heavy load. I have not measured it on a hosted
-runner, and I could not run GitHub Actions here.
+The resulting lock is byte-identical to this branch's `Cargo.lock` except `clipboard-win` (5.4.1
+there, 5.4.2 here: the step 3 yank fix, which the job does not apply).
+
+From this branch's lock (exit 0, 9 s): `aligned=0 matched=541 still_refused=15 off_consumer=0
+fork_ahead=0 fork_only=6`. `redox_syscall` 0.9.5 is now FORK-ONLY, because it is the starting
+lock. The output lock is unchanged.
+
+Ref validation: `consumer_ref=../../other/repo/main` is rejected before any network call (exit 1).
+
+The test step at this lock is the new-lock row in "Gates": `iceberg` lib 4690 passed,
+`iceberg-datafusion` lib 464 passed. I have not measured the runtime on a hosted runner, and I
+could not run GitHub Actions here.
 
 ## Files touched
 
