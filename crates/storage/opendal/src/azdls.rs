@@ -115,12 +115,7 @@ pub(crate) fn azdls_resolve<'a>(
     let path = absolute_path.parse::<AzureStoragePath>()?;
     match_path_with_config(&path, config, configured_scheme)?;
 
-    // Paths to files in ADLS tend to be written in fully qualified form,
-    // including their filesystem and account name.
-    // OpenDAL's operator methods expect only the relative path, so we split it
-    // off and save it for later use.
-    let relative_path_len = path.path.len();
-    let (_, relative_path) = absolute_path.split_at(absolute_path.len() - relative_path_len);
+    let relative_path = raw_path_after_authority(absolute_path)?;
 
     Ok(AzdlsResolved {
         filesystem: path.filesystem.clone(),
@@ -268,11 +263,6 @@ struct AzureStoragePath {
     /// The endpoint suffix, e.g., `core.windows.net` for the public cloud
     /// endpoint.
     endpoint_suffix: String,
-
-    /// Path to the file.
-    ///
-    /// It is relative to the `root` of the `AzdlsConfig`.
-    path: String,
 }
 
 impl AzureStoragePath {
@@ -310,9 +300,28 @@ impl FromStr for AzureStoragePath {
             filesystem: filesystem.to_string(),
             account_name: account_name.to_string(),
             endpoint_suffix: endpoint_suffix.to_string(),
-            path: url.path().to_string(),
         })
     }
+}
+
+const JAVA_REGEX_LINE_TERMINATORS: [char; 5] = ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
+
+fn raw_path_after_authority(location: &str) -> Result<&str> {
+    let (_, authority_and_path) = location.split_once("://").ok_or_else(|| {
+        Error::new(
+            ErrorKind::DataInvalid,
+            format!("AzureStoragePath: No '://' after the scheme in path: {location}"),
+        )
+    })?;
+    let path = authority_and_path
+        .find(['/', '?', '#'])
+        .map_or("", |authority_end| &authority_and_path[authority_end..]);
+    ensure_data_valid!(
+        !path.contains(JAVA_REGEX_LINE_TERMINATORS),
+        "AzureStoragePath: Line terminator in path: {}",
+        location.escape_debug()
+    );
+    Ok(path)
 }
 
 fn parse_azure_storage_endpoint(url: &Url) -> Result<(&str, &str, &str)> {
@@ -550,6 +559,144 @@ mod tests {
         assert_eq!(rel, "");
     }
 
+    fn resolve_relative_path(
+        location: &str,
+        scheme: AzureStorageScheme,
+    ) -> iceberg::Result<String> {
+        let config = AzdlsConfig {
+            account_name: Some("myaccount".to_string()),
+            ..Default::default()
+        };
+        let (op, relative_path) = azdls_create_operator(location, &config, &scheme)?;
+        assert_eq!(op.info().name(), "myfs", "filesystem of {location:?}");
+        Ok(relative_path.to_string())
+    }
+
+    fn assert_abfss_relative_path(path_after_authority: &str) {
+        let location = format!("abfss://myfs@myaccount.dfs.core.windows.net{path_after_authority}");
+        let relative_path = resolve_relative_path(&location, AzureStorageScheme::Abfss)
+            .unwrap_or_else(|e| panic!("resolve {location:?}: {e}"));
+        assert_eq!(relative_path, path_after_authority, "location {location:?}");
+    }
+
+    #[test]
+    fn test_azdls_relative_path_plain_ascii_is_raw_suffix() {
+        assert_abfss_relative_path("/dir/file.parquet");
+    }
+
+    #[test]
+    fn test_azdls_relative_path_keeps_caret_unencoded() {
+        assert_abfss_relative_path("/dir^x/file.parquet");
+    }
+
+    #[test]
+    fn test_azdls_relative_path_keeps_space_unencoded() {
+        assert_abfss_relative_path("/dir x/file.parquet");
+    }
+
+    #[test]
+    fn test_azdls_relative_path_keeps_non_ascii_unencoded() {
+        assert_abfss_relative_path("/données/file.parquet");
+    }
+
+    #[test]
+    fn test_azdls_relative_path_keeps_hash_as_path_text() {
+        assert_abfss_relative_path("/dir/a#b.parquet");
+    }
+
+    #[test]
+    fn test_azdls_relative_path_keeps_question_mark_as_path_text() {
+        assert_abfss_relative_path("/dir/a?b.parquet");
+    }
+
+    #[test]
+    fn test_azdls_relative_path_keeps_question_mark_and_hash_as_path_text() {
+        assert_abfss_relative_path("/dir/a?b#c.parquet");
+    }
+
+    #[test]
+    fn test_azdls_relative_path_long_non_ascii_resolves_without_panic() {
+        assert_abfss_relative_path("/数据数据数据数据/f.parquet");
+    }
+
+    #[test]
+    fn test_azdls_relative_path_keeps_percent_encoding_verbatim() {
+        assert_abfss_relative_path("/dir/a%20b.parquet");
+        assert_abfss_relative_path("/dir/city=S%C3%A3o+Paulo/f.parquet");
+    }
+
+    #[test]
+    fn test_azdls_relative_path_keeps_tab_as_path_text() {
+        assert_abfss_relative_path("/a\tb.parquet");
+    }
+
+    #[test]
+    fn test_azdls_relative_path_query_or_fragment_right_after_authority_is_path_text() {
+        assert_abfss_relative_path("?x");
+        assert_abfss_relative_path("#x");
+    }
+
+    #[test]
+    fn test_azdls_relative_path_filesystem_root_with_trailing_slash() {
+        assert_abfss_relative_path("/");
+        assert_abfss_relative_path("");
+    }
+
+    #[test]
+    fn test_azdls_relative_path_other_schemes_keep_raw_suffix() {
+        let cases = [
+            (
+                "abfs://myfs@myaccount.dfs.core.windows.net/dir x/a?b.parquet",
+                AzureStorageScheme::Abfs,
+                "/dir x/a?b.parquet",
+            ),
+            (
+                "wasbs://myfs@myaccount.blob.core.windows.net/dir x/a?b.parquet",
+                AzureStorageScheme::Wasbs,
+                "/dir x/a?b.parquet",
+            ),
+            (
+                "wasb://myfs@myaccount.blob.core.windows.net/dir x/a?b.parquet",
+                AzureStorageScheme::Wasb,
+                "/dir x/a?b.parquet",
+            ),
+            (
+                "wasbs://myfs@myaccount.blob.core.windows.net/données/a#b.parquet",
+                AzureStorageScheme::Wasbs,
+                "/données/a#b.parquet",
+            ),
+        ];
+        for (location, scheme, expected) in cases {
+            let relative_path = resolve_relative_path(location, scheme)
+                .unwrap_or_else(|e| panic!("resolve {location:?}: {e}"));
+            assert_eq!(relative_path, expected, "location {location:?}");
+        }
+    }
+
+    #[test]
+    fn test_azdls_relative_path_rejects_java_line_terminators() {
+        for terminator in ["\n", "\r", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let location =
+                format!("abfss://myfs@myaccount.dfs.core.windows.net/a{terminator}b.parquet");
+            let err = resolve_relative_path(&location, AzureStorageScheme::Abfss)
+                .expect_err("a line terminator in the path must be rejected");
+            assert_eq!(err.kind(), iceberg::ErrorKind::DataInvalid, "{location:?}");
+            assert!(
+                err.message().contains("Line terminator in path"),
+                "{location:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_azdls_relative_path_rejects_location_without_raw_authority_separator() {
+        let location = "abfss:/\t/myfs@myaccount.dfs.core.windows.net/dir/file.parquet";
+        let err = resolve_relative_path(location, AzureStorageScheme::Abfss)
+            .expect_err("a location without a raw '://' must be rejected");
+        assert_eq!(err.kind(), iceberg::ErrorKind::DataInvalid);
+        assert!(err.message().contains("No '://'"), "{err}");
+    }
+
     #[test]
     fn test_azure_storage_path_parse() {
         let test_cases = vec![
@@ -561,7 +708,6 @@ mod tests {
                     filesystem: "somefs".to_string(),
                     account_name: "myaccount".to_string(),
                     endpoint_suffix: "core.windows.net".to_string(),
-                    path: "/path/to/file.parquet".to_string(),
                 }),
             ),
             (
@@ -605,7 +751,6 @@ mod tests {
                     filesystem: "myfs".to_string(),
                     account_name: "myaccount".to_string(),
                     endpoint_suffix: "core.windows.net".to_string(),
-                    path: "/path/to/file.parquet".to_string(),
                 },
                 "https://myaccount.dfs.core.windows.net",
             ),
@@ -616,7 +761,6 @@ mod tests {
                     filesystem: "myfs".to_string(),
                     account_name: "myaccount".to_string(),
                     endpoint_suffix: "core.windows.net".to_string(),
-                    path: "/path/to/file.parquet".to_string(),
                 },
                 "http://myaccount.dfs.core.windows.net",
             ),
@@ -627,7 +771,6 @@ mod tests {
                     filesystem: "myfs".to_string(),
                     account_name: "myaccount".to_string(),
                     endpoint_suffix: "core.windows.net".to_string(),
-                    path: "/path/to/file.parquet".to_string(),
                 },
                 "https://myaccount.dfs.core.windows.net",
             ),
