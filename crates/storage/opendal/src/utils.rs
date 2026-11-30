@@ -17,7 +17,10 @@
 
 mod redact;
 
-pub(crate) use redact::RedactedError;
+#[cfg(test)]
+pub(crate) mod test_support;
+
+pub(crate) use redact::{RedactedError, RedactingRetryInterceptor};
 
 pub(crate) fn is_truthy(value: &str) -> bool {
     ["true", "t", "1", "on"].contains(&value.to_lowercase().as_str())
@@ -61,8 +64,7 @@ pub(crate) fn join_list_location(base: &str, entry_path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error as StdError;
-
+    use super::test_support::error_renderings;
     use super::{from_opendal_error, join_list_location, scheme_relative_path};
 
     const S3_PRESIGNED_URL: &str = "https://bucket.s3.us-east-1.amazonaws.com/dir/k.parquet?X-Amz-Credential=AKIDEXAMPLESECRET%2F20240101&X-Amz-Security-Token=S3SESSIONSECRET&X-Amz-Signature=S3SIGNATURESECRET&prefix=dir";
@@ -88,27 +90,11 @@ mod tests {
             .set_source(transport)
     }
 
-    fn renderings(error: &iceberg::Error) -> Vec<String> {
-        let mut renderings = vec![
-            format!("{error}"),
-            format!("{error:?}"),
-            format!("{error:#?}"),
-        ];
-        let mut level = error.source();
-        while let Some(source) = level {
-            renderings.push(format!("{source}"));
-            renderings.push(format!("{source:?}"));
-            renderings.push(format!("{source:#?}"));
-            level = source.source();
-        }
-        renderings
-    }
-
     #[test]
     fn test_from_opendal_error_redacts_non_azure_secrets_in_every_rendering_of_the_chain() {
         let error = from_opendal_error(send_failure());
 
-        let renderings = renderings(&error);
+        let renderings = error_renderings(&error);
         assert_eq!(renderings.len(), 12, "{renderings:#?}");
         for rendering in &renderings {
             for secret in SECRETS {

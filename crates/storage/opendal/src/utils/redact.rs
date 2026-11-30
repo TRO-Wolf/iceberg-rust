@@ -17,6 +17,9 @@
 
 use std::error::Error as StdError;
 use std::fmt::{self, Display, Formatter};
+use std::time::Duration;
+
+use opendal::layers::RetryInterceptor;
 
 const REDACTED: &str = "REDACTED";
 
@@ -105,6 +108,18 @@ impl StdError for RedactedError {
     }
 }
 
+pub(crate) struct RedactingRetryInterceptor;
+
+impl RetryInterceptor for RedactingRetryInterceptor {
+    fn intercept(&self, error: &opendal::Error, retry_after: Duration) {
+        tracing::warn!(
+            retry_after_seconds = retry_after.as_secs_f64(),
+            error = %redact_url_query_values(&error.to_string()),
+            "retrying a storage operation"
+        );
+    }
+}
+
 pub(crate) fn redact_url_query_values(text: &str) -> String {
     let mut redacted = String::with_capacity(text.len());
     let mut rest = text;
@@ -136,7 +151,7 @@ fn push_redacted_url_body(url_body: &str, redacted: &mut String) {
     };
     match before_fragment.split_once('?') {
         Some((location, query)) => {
-            redacted.push_str(location);
+            push_redacted_location(location, redacted);
             redacted.push('?');
             for (index, parameter) in query.split('&').enumerate() {
                 if index > 0 {
@@ -145,7 +160,7 @@ fn push_redacted_url_body(url_body: &str, redacted: &mut String) {
                 push_redacted_query_parameter(parameter, redacted);
             }
         }
-        None => redacted.push_str(before_fragment),
+        None => push_redacted_location(before_fragment, redacted),
     }
     if let Some(fragment) = fragment {
         redacted.push('#');
@@ -153,6 +168,26 @@ fn push_redacted_url_body(url_body: &str, redacted: &mut String) {
             redacted.push_str(REDACTED);
         }
     }
+}
+
+fn push_redacted_location(location: &str, redacted: &mut String) {
+    let (authority, path) = location.split_at(location.find('/').unwrap_or(location.len()));
+    match authority.rsplit_once('@') {
+        Some((user_info, host)) => {
+            match user_info.split_once(':') {
+                Some((user, _)) => {
+                    redacted.push_str(user);
+                    redacted.push(':');
+                    redacted.push_str(REDACTED);
+                }
+                None => redacted.push_str(user_info),
+            }
+            redacted.push('@');
+            redacted.push_str(host);
+        }
+        None => redacted.push_str(authority),
+    }
+    redacted.push_str(path);
 }
 
 fn push_redacted_query_parameter(parameter: &str, redacted: &mut String) {
@@ -179,9 +214,13 @@ fn is_allowed_query_parameter(key: &str) -> bool {
 mod tests {
     use std::error::Error as StdError;
     use std::fmt::{self, Display, Formatter};
+    use std::time::Duration;
 
-    use super::{MAX_SOURCE_DEPTH, RedactedError, redact_url_query_values};
+    use opendal::layers::RetryInterceptor;
+
+    use super::{RedactedError, RedactingRetryInterceptor, redact_url_query_values};
     use crate::utils::from_opendal_error;
+    use crate::utils::test_support::{ThreadEventCapture, error_chain_texts};
 
     #[test]
     fn test_sas_signature_is_redacted_and_the_rest_of_the_url_is_kept() {
@@ -314,6 +353,92 @@ mod tests {
     }
 
     #[test]
+    fn test_punctuation_inside_a_value_stays_redacted() {
+        assert_eq!(
+            redact_url_query_values("https://h.example/p?sig=a,b)c;d'e]f}g&sv=1"),
+            "https://h.example/p?sig=REDACTED&sv=1"
+        );
+        assert_eq!(
+            redact_url_query_values("https://h.example/p?sv=1&sig=SEC,RETI, next"),
+            "https://h.example/p?sv=1&sig=REDACTED, next"
+        );
+        assert_eq!(
+            redact_url_query_values("(https://h.example/p?sig=a,b)c): next"),
+            "(https://h.example/p?sig=REDACTED): next"
+        );
+        assert_eq!(
+            redact_url_query_values("{ url: https://h.example/p?sig=a;b'c]d}e }"),
+            "{ url: https://h.example/p?sig=REDACTED }"
+        );
+    }
+
+    #[test]
+    fn test_a_user_info_password_is_redacted_and_the_user_is_kept() {
+        assert_eq!(
+            redact_url_query_values(
+                "url: http://user:UserInfoPassword@127.0.0.1:9000/bucket/key.parquet, called"
+            ),
+            "url: http://user:REDACTED@127.0.0.1:9000/bucket/key.parquet, called"
+        );
+        assert_eq!(
+            redact_url_query_values("https://user:pa%40ss:word@h.example?sig=s1#f"),
+            "https://user:REDACTED@h.example?sig=REDACTED#REDACTED"
+        );
+        assert_eq!(
+            redact_url_query_values("https://:secret@h.example/p https://user:@h.example/p"),
+            "https://:REDACTED@h.example/p https://user:REDACTED@h.example/p"
+        );
+        assert_eq!(
+            redact_url_query_values("https://a:b@c@h.example/p"),
+            "https://a:REDACTED@h.example/p"
+        );
+        for kept in [
+            "abfss://myfs@myaccount.dfs.core.windows.net/dir/a.parquet",
+            "wasbs://container@myaccount.blob.core.windows.net/a",
+            "https://h.example:8443/p/user:x@y",
+            "https://h.example/p?prefix=a",
+        ] {
+            assert_eq!(redact_url_query_values(kept), kept);
+        }
+    }
+
+    #[test]
+    fn test_retry_interceptor_warns_with_the_delay_and_the_redacted_error() {
+        let error = opendal::Error::new(opendal::ErrorKind::Unexpected, "send http request")
+            .with_context(
+                "url",
+                "https://h.example/myfs/a.parquet?action=getStatus&sv=1&sig=RetrySecret",
+            )
+            .set_temporary();
+        let capture = ThreadEventCapture::start();
+
+        RedactingRetryInterceptor.intercept(&error, Duration::from_millis(1500));
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1, "{events:#?}");
+        let event = &events[0];
+        assert_eq!(event.level, tracing::Level::WARN);
+        assert!(
+            event.target.starts_with("iceberg_storage_opendal"),
+            "{events:#?}"
+        );
+        assert_eq!(
+            event.fields.get("retry_after_seconds").map(String::as_str),
+            Some("1.5")
+        );
+        assert_eq!(
+            event.fields.get("error").map(String::as_str),
+            Some(
+                "Unexpected (temporary) at , context: { url: https://h.example/myfs/a.parquet?action=REDACTED&sv=1&sig=REDACTED } => send http request"
+            )
+        );
+        assert!(
+            !format!("{events:?}").contains("RetrySecret"),
+            "{events:#?}"
+        );
+    }
+
+    #[test]
     fn test_a_url_without_a_query_is_unchanged() {
         for text in [
             "https://myaccount.dfs.core.windows.net/myfs/a.parquet",
@@ -406,44 +531,41 @@ mod tests {
         level
     }
 
-    fn chain_texts(error: &(dyn StdError + 'static)) -> Vec<String> {
-        std::iter::successors(Some(error), |&level| level.source())
-            .map(ToString::to_string)
-            .collect()
-    }
-
     #[test]
     fn test_redacted_error_keeps_one_redacted_level_per_source() {
         let original = chain_of(3);
         let redacted = RedactedError::new(&original);
 
-        assert_eq!(chain_texts(&redacted), vec![
+        assert_eq!(error_chain_texts(&redacted), vec![
             "level 0 https://h.example/p?sig=REDACTED",
             "level 1 https://h.example/p?sig=REDACTED",
             "level 2 https://h.example/p?sig=REDACTED",
         ]);
-        let expected: Vec<String> = chain_texts(&original)
+        let expected: Vec<String> = error_chain_texts(&original)
             .iter()
             .map(|text| redact_url_query_values(text))
             .collect();
-        assert_eq!(chain_texts(&redacted), expected);
+        assert_eq!(error_chain_texts(&redacted), expected);
         let debug = format!("{redacted:?} {redacted:#?}");
         assert!(debug.contains("sig=REDACTED"), "{debug}");
         assert!(!debug.contains("sig=s"), "{debug}");
     }
 
     #[test]
-    fn test_redacted_error_stops_at_the_source_depth_bound() {
-        let original = chain_of(MAX_SOURCE_DEPTH + 4);
+    fn test_redacted_error_stops_at_sixteen_levels() {
+        let original = chain_of(20);
         let redacted = RedactedError::new(&original);
 
-        let texts = chain_texts(&redacted);
-        let deepest_kept = format!(
-            "level {} https://h.example/p?sig=REDACTED",
-            MAX_SOURCE_DEPTH - 1
+        let texts = error_chain_texts(&redacted);
+        assert_eq!(texts.len(), 16);
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some("level 15 https://h.example/p?sig=REDACTED")
         );
-        assert_eq!(texts.len(), MAX_SOURCE_DEPTH);
-        assert_eq!(texts.last(), Some(&deepest_kept));
+        assert_eq!(
+            error_chain_texts(&RedactedError::new(&chain_of(16))).len(),
+            16
+        );
     }
 
     const SAS_URL: &str = "https://myaccount.dfs.core.windows.net/myfs/a.parquet?action=getStatus&sv=2024-01-01&sig=s1";
@@ -483,7 +605,10 @@ mod tests {
             without_backtrace(&format!("{converted:?}")),
             redact_url_query_values(without_backtrace(&original_debug))
         );
-        assert_eq!(chain_texts(&converted).len(), chain_texts(&original).len());
-        assert_eq!(chain_texts(&converted).len(), 4);
+        assert_eq!(
+            error_chain_texts(&converted).len(),
+            error_chain_texts(&original).len()
+        );
+        assert_eq!(error_chain_texts(&converted).len(), 4);
     }
 }

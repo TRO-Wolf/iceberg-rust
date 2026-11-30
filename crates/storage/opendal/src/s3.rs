@@ -329,4 +329,80 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn test_send_failure_error_text_redacts_an_endpoint_user_info_password() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use iceberg::io::{
+            S3_ACCESS_KEY_ID, S3_DISABLE_CONFIG_LOAD, S3_DISABLE_EC2_METADATA, S3_ENDPOINT,
+            S3_REGION, S3_SECRET_ACCESS_KEY, Storage,
+        };
+        use opendal::layers::HttpClientLayer;
+        use opendal::raw::HttpClient;
+
+        use crate::utils::test_support::{closed_local_port, error_renderings};
+        use crate::{OpenDalStorage, OperatorCache};
+
+        let port = closed_local_port();
+        let props = HashMap::from([
+            (
+                S3_ENDPOINT.to_string(),
+                format!("http://user:UserInfoPasswordSecret@127.0.0.1:{port}"),
+            ),
+            (S3_ACCESS_KEY_ID.to_string(), "test-access-key".to_string()),
+            (
+                S3_SECRET_ACCESS_KEY.to_string(),
+                "test-secret-key".to_string(),
+            ),
+            (S3_REGION.to_string(), "us-east-1".to_string()),
+            (S3_DISABLE_CONFIG_LOAD.to_string(), "true".to_string()),
+            (S3_DISABLE_EC2_METADATA.to_string(), "true".to_string()),
+        ]);
+        let operator_cache = OperatorCache::default();
+        let storage = OpenDalStorage::S3 {
+            configured_scheme: "s3".to_string(),
+            config: Arc::new(s3_config_parse(props).expect("s3 properties parse")),
+            customized_credential_load: None,
+            operator_cache: operator_cache.clone(),
+        };
+        let location = "s3://bucket/key.parquet";
+        let (operator, _) = storage
+            .create_operator(&location)
+            .expect("the location resolves");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("the test http client builds");
+        for cached_operator in operator_cache
+            .inner
+            .lock()
+            .expect("operator cache lock is not poisoned")
+            .values_mut()
+        {
+            *cached_operator = operator
+                .clone()
+                .layer(HttpClientLayer::new(HttpClient::with(client.clone())));
+        }
+
+        let Err(error) = storage.metadata(location).await else {
+            panic!("nothing listens on port {port}, so the stat must fail");
+        };
+
+        for rendering in error_renderings(&error) {
+            assert!(
+                !rendering.contains("UserInfoPasswordSecret"),
+                "the endpoint password is in the error text: {rendering}"
+            );
+        }
+        let display = format!("{error}");
+        assert!(
+            display.contains(&format!(
+                "url: http://user:REDACTED@127.0.0.1:{port}/bucket/key.parquet, "
+            )),
+            "{display}"
+        );
+        assert_eq!(error.kind(), iceberg::ErrorKind::Unexpected);
+    }
 }

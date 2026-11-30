@@ -40,7 +40,7 @@ use opendal::layers::{ConcurrentLimitLayer, RetryLayer};
 use opendal::raw::ConcurrentTasks;
 use opendal::{Executor, Operator};
 use serde::{Deserialize, Serialize};
-use utils::from_opendal_error;
+use utils::{RedactingRetryInterceptor, from_opendal_error};
 
 /// Per-operator concurrent request cap applied once when an Operator is first cached.
 ///
@@ -140,7 +140,7 @@ pub(crate) async fn stat_incomplete_list_entries(
 ///
 /// Never re-apply on a cache hit: a stacked `RetryLayer` multiplies retries.
 fn finish_operator(op: Operator) -> Operator {
-    op.layer(RetryLayer::new())
+    op.layer(RetryLayer::new().with_notify(RedactingRetryInterceptor))
         .layer(ConcurrentLimitLayer::new(OPERATOR_CONCURRENT_LIMIT))
 }
 

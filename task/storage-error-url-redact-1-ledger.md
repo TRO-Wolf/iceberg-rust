@@ -22,24 +22,38 @@
 **Ledger id:** `STORAGE-ERROR-URL-REDACT-1-2026-11-30`
 **Branch:** `fix/storage-error-url-redact`, cut from `e727957fe`. That commit is the head of
 `fix/azdls-https-endpoint` (PR #394), which is stacked on `fix/azdls-sas-token-scope` (PR #393). Neither
-is merged. Review the unit as `git diff e727957fe..HEAD`.
+is merged. Review the unit as `git diff e727957fe..HEAD`. Round 1 is `6540d0961`. Round 2 (§9) is the
+commit after it.
 **Matrix:** row R131 (FileIO), status unchanged (✅). The residue "SAS `sig` in send-failure error text"
 is fixed.
 **Files:**
 
-| File | Lines before → after | Change |
+| File | Lines at `e727957fe` → round 1 → round 2 | Change |
 |---|---|---|
-| `crates/storage/opendal/src/utils/redact.rs` | new → 489 | `RedactedError`, `redact_url_query_values`, the allowlist; unit tests |
-| `crates/storage/opendal/src/utils.rs` | 95 → 172 | `from_opendal_error` sets a `RedactedError` as the source; one conversion test |
-| `crates/storage/opendal/src/storage_impl.rs` | 237 → 237 | the `write_new` conflict arm sets a `RedactedError` as the source |
-| `crates/storage/opendal/src/azdls/properties.rs` | 890 → 893 | declares the test module below |
-| `crates/storage/opendal/src/azdls/properties/error_text_tests.rs` | new → 182 | two tests on the production `Storage` path |
+| `crates/storage/opendal/src/utils/redact.rs` | new → 489 → 614 | `RedactedError`, `redact_url_query_values`, the allowlist, `RedactingRetryInterceptor`; unit tests |
+| `crates/storage/opendal/src/utils/test_support.rs` | new in round 2 → 138 | test-only: closed port, renderings, chain texts, a global `tracing` event capture |
+| `crates/storage/opendal/src/utils.rs` | 95 → 172 → 158 | `from_opendal_error` sets a `RedactedError` as the source; one conversion test |
+| `crates/storage/opendal/src/storage_impl.rs` | 237 → 237 → 237 | the `write_new` conflict arm sets a `RedactedError` as the source |
+| `crates/storage/opendal/src/lib.rs` | 1934 → 1934 → 1934 | round 2: `finish_operator` installs `RedactingRetryInterceptor` (2 lines changed, net 0) |
+| `crates/storage/opendal/src/s3.rs` | 332 → 332 → 408 | round 2: one real-path user-info test |
+| `crates/storage/opendal/src/azdls/properties.rs` | 890 → 893 → 893 | declares the test module below |
+| `crates/storage/opendal/src/azdls/properties/error_text_tests.rs` | new → 182 → 216 | three tests on the production `Storage` path |
+| `crates/storage/opendal/Cargo.toml`, `Cargo.lock` | +1 line each in round 2 | `tracing`, owner-approved (below) |
 | `docs/parity/GAP_MATRIX.md`, this ledger | | dated R131 sentence; this record |
 
-`lib.rs` is not changed and stays at its 1934 ceiling. Every changed `.rs` file is under the default
-ceiling of 1000. No ceiling changes. `Cargo.toml`, `Cargo.lock` and `deny.toml` are not changed.
-`url` is already a dependency of this crate, but the redaction does not need it. `crates/storage/` has
-no `map.md`.
+`lib.rs` stays at its 1934 ceiling. Every other changed `.rs` file is under the default ceiling of 1000.
+No ceiling changes. `deny.toml` is not changed. `crates/storage/` has no `map.md`.
+
+**Dependency approval.** The owner approved this on 2026-11-30, for round 2, scoped to exactly two
+changes:
+
+- `tracing = { workspace = true }` under `[dependencies]` in `crates/storage/opendal/Cargo.toml`;
+- the resulting `Cargo.lock` line, `"tracing",` in the `iceberg-storage-opendal` dependency list.
+
+`git diff 6540d0961 -- Cargo.lock` is that one added line. The lock already held `tracing` 0.1.x through
+`iceberg`, so no package was added. `git diff 6540d0961 -- deny.toml` is empty. `cargo machete` (in
+`make check`) passes, because `redact.rs` uses `tracing::warn!` in production code. Round 1 changed no
+manifest or lock.
 
 ## 1. Defect
 
@@ -97,7 +111,8 @@ bootstrap methods.
 - Offsets 25-69: otherwise each name goes through `lambda$new$0` (`toLowerCase(Locale.ROOT)`) into a
   `Set`, `api-version` is added (offset 54), and the predicate is `lambda$new$1`:
   `set.contains(name.toLowerCase(Locale.ROOT))`. So the match ignores case.
-- `getRedactedUrl(URL)`, offsets 1-16: an empty query returns `url.toString()` unchanged.
+- `getRedactedUrl(URL)`, offsets 0-16: an empty query returns `url.toString()` unchanged, with its user
+  info and fragment.
 - Offsets 19-43: `ImplUtils.parseUrl(url, false)`, then each pair from
   `CoreUtils.parseQueryParameters(query)` goes to `lambda$getRedactedUrl$2`, then `UrlBuilder.toString()`.
 - `lambda$getRedactedUrl$2`: an allowed name keeps its value (offsets 13-40). Any other name gets the
@@ -107,7 +122,8 @@ Helpers, same jar:
 
 - `ImplUtils.parseUrl(URL, boolean)` copies the protocol (offsets 13-30), host (35-56), port (61-75) and
   path (80-101). It copies the query only when the flag is true (124-131). It never reads the user info
-  or the fragment. So Java's sanitized URL has neither.
+  or the fragment. So when the query is non-empty, Java's sanitized URL has neither. When the query is
+  empty, `getRedactedUrl` never calls it (offsets 0-16), and both stay.
 - `ImplUtils$QueryParameterIterator.next()` splits on `&` (`indexOf(38)`, offset 153). The name ends at the
   first `=` (offset 38). A pair with no `=` gets the value `""` (offsets 77 and 117). Nothing is
   percent-decoded.
@@ -211,17 +227,22 @@ the URL. The original error objects are dropped at conversion. No later renderin
   matched with ASCII case folding.
 - **Any other name** keeps the name and gets the value `REDACTED`, as in Java. An empty value is also
   `REDACTED`.
-- **The scheme, user info, host, port and path** are kept.
+- **User info** (round 2): the part before the last `@` of the authority. A password, the text after its
+  first `:`, becomes `REDACTED`, so `user:secret@` reads `user:REDACTED@`. A user name with no `:` is
+  kept, so `abfss://myfs@…` stays readable.
+- **The scheme, user name, host, port and path** are kept.
 
 ### 3.4 Differences from `UrlSanitizer`
 
 - A pair with no `=` and a name not on the list becomes `REDACTED`. Java writes `name=REDACTED`, so it
   keeps a bare value such as `?SECRET` as a name.
-- A fragment becomes `#REDACTED`. Java drops it.
+- A fragment becomes `#REDACTED`. Java drops it when the query is non-empty, and keeps it when the query
+  is empty.
 - Case folding is ASCII. Java uses `toLowerCase(Locale.ROOT)`. A non-ASCII name that Java folds onto an
   allowed name (for example with U+212A KELVIN SIGN) stays redacted here.
 - The fork keeps pair order and repeated names in place. Java groups them. This changes no value.
-- The fork keeps user info. Java drops it. This is the one place the fork keeps more than Java. See §8.
+- The fork keeps the user name and redacts a password, with or without a query. Java drops the user info
+  when the query is non-empty, and keeps all of it, password included, when the query is empty.
 - A value whose last characters are `)`, `,` or `:` shows those characters after `REDACTED`. The
   secrets on these paths (a SAS `sig`, an S3 or GCS signature, an STS token) are base64,
   percent-encoded or hex. None of those forms ends with `)`, `,` or `:`.
@@ -234,17 +255,37 @@ the URL. The original error objects are dropped at conversion. No later renderin
   `RetryLayer` reads it on the original error, before the conversion.
 - The message `Failure in doing io operation` and the `write_new` message are unchanged.
 - `write_new` still reads `error.kind()` on the original error to pick its arm.
+- OpenDAL's `RetryLayer` keeps its policy: 3 retries after 1 s, 2 s and 4 s. Round 2 changes only its
+  notify hook (§3.6).
+
+### 3.6 The retry warning (round 2)
+
+OpenDAL 0.55 `RetryLayer::new()` installs `DefaultRetryInterceptor` (`layers/retry.rs:265-273`). It logs
+`will retry after {}s because: {err}` at WARN, target `opendal::layers::retry`, through the `log` crate.
+`err` is the original error, before any conversion, so the line holds the full URL and the SAS `sig`.
+`client.rs:244-251` marks a reqwest `is_request()` error temporary, so every send failure is retried and
+logged three times.
+
+`finish_operator` (`lib.rs`) now uses `RetryLayer::new().with_notify(RedactingRetryInterceptor)`.
+`RedactingRetryInterceptor` (`utils/redact.rs`) emits one `tracing::warn!` per retry:
+
+- target `iceberg_storage_opendal::utils::redact`;
+- field `retry_after_seconds`, the delay as `f64`;
+- field `error`, `redact_url_query_values(&error.to_string())`, the same function as the error text;
+- message `retrying a storage operation`.
+
+The level stays WARN. The fork logs through `tracing`, as AGENTS.md asks.
 
 ## 4. What changed in error rendering
 
 | Rendering | Before | After |
 |---|---|---|
-| `format!("{err}")` | kind, message, then the OpenDAL `Display` | the same text, with each non-allowed query value and each fragment `REDACTED` |
-| `format!("{err:?}")` | `Source:` line = every level's `Display`, joined by `: ` | the same text, with the same values `REDACTED` |
+| `format!("{err}")` | kind, message, then the OpenDAL `Display` | the same text, with each non-allowed query value, each fragment and each user-info password `REDACTED` (see the over-redaction note below) |
+| `format!("{err:?}")` | `Source:` line = every level's `Display`, joined by `: ` | the same text, with the same parts `REDACTED` |
 | `format!("{err:#?}")` | the OpenDAL `Debug` struct, then `reqwest::Error`, then hyper-util's `Debug` | nested `RedactedError { message, source }`, one per level |
 | `err.source()` and below | `opendal::Error`, `reqwest::Error`, hyper-util errors, `std::io::Error` | `RedactedError`, same number of levels (16 at most) |
 
-**Proof that only secret values changed.**
+**Proof that only secret values changed on the real renderings.**
 
 - `test_converted_error_renders_as_the_original_with_only_query_values_redacted` builds the old error
   and the new one from the same OpenDAL chain. It asserts `{new}` equals `redact({old})`, `{new:?}`
@@ -253,6 +294,15 @@ the URL. The original error objects are dropped at conversion. No later renderin
   In the old text, `action=getStatus` → `action=REDACTED` and `sig=SasSignatureSecret%2Bvalue%3D` →
   `sig=REDACTED` gives exactly the new text, for the top `Display`, the top `Debug`, and the `Display`
   of each of the five source levels (`unit11/probe-old.log`, `unit11/probe-new.log`).
+
+**Over-redaction (round 2 correction).** Round 1 said every other character is unchanged. That holds
+for the renderings above, not for every text. The rule reads any character after a URL as part of it,
+up to whitespace, a control character, `"`, `<` or `>`, less a trailing run of `)`, `,` and `:`. So a
+`}`, `]`, `'`, `;`, `\`, `.` or `!` written directly after a redacted value, with no space, becomes part
+of `REDACTED` and is not shown. For example `{url: https://h/p?sig=x}` reads
+`{url: https://h/p?sig=REDACTED`. This drops text. It never shows a secret. No rendering in this
+section puts such a character directly after a URL: OpenDAL writes ` }` and `, `, reqwest writes `)`,
+and anyhow writes `: `.
 
 **What is lost.**
 
@@ -270,6 +320,21 @@ the URL. The original error objects are dropped at conversion. No later renderin
 - Query values that are not secret but are not on Java's list, such as `action=getStatus` and
   `resource=file`, now read `REDACTED`. That is Java's rule.
 
+### 4.1 Retry warnings (round 2)
+
+| | Before | After |
+|---|---|---|
+| Emitter | OpenDAL `DefaultRetryInterceptor` | the fork's `RedactingRetryInterceptor` |
+| Facade | `log` | `tracing` |
+| Target | `opendal::layers::retry` | `iceberg_storage_opendal::utils::redact` |
+| Level | WARN | WARN |
+| Text | `will retry after {d}s because: {err}`, raw | message `retrying a storage operation`, fields `retry_after_seconds` and `error` (redacted as in §3.3) |
+| Count | one per retry (3 for a refused connection) | the same |
+
+A `log` filter or subscriber that matched `opendal::layers::retry` no longer sees these lines. A
+`tracing` subscriber sees them under the new target. An application that only installs a `log` logger,
+with no `tracing` bridge, no longer sees retry warnings.
+
 ## 5. Evidence
 
 ### 5.1 Tests
@@ -279,13 +344,19 @@ the URL. The original error objects are dropped at conversion. No later renderin
 | `azdls/properties/error_text_tests.rs` `test_send_failure_error_text_redacts_the_sas_signature` | a real send failure through `Storage::metadata` puts no SAS signature in any rendering of the error or its chain; the text still holds `url: https://myaccount.dfs.core.windows.net/myfs/a.parquet?action=REDACTED&sv=2024-01-01&sig=REDACTED, ` and `error sending request for url (…same…)`; kind `Unexpected`, not retryable | **red** |
 | `azdls/properties/error_text_tests.rs` `test_write_new_conflict_error_text_redacts_the_sas_signature` | the `write_new` conflict arm puts no SAS signature in any rendering; the text holds `uri: …?resource=REDACTED&sv=2024-01-01&sig=REDACTED, ` and starts `PreconditionFailed => Cannot create … source: ConditionNotMatch`; kind `PreconditionFailed` | **red** |
 | `utils.rs` `test_from_opendal_error_redacts_non_azure_secrets_in_every_rendering_of_the_chain` | S3 presign (`X-Amz-Credential`, `X-Amz-Security-Token`, `X-Amz-Signature`) and GCS `X-Goog-Signature` values are in none of the 12 renderings; the redacted URLs are exact; kind `Unexpected`; not retryable although the OpenDAL error is temporary | **red** |
-| `utils/redact.rs`, 18 tests | the rule of §3.3 and §3.4, the chain shape, the depth bound, and old-versus-new equality (§4) | not on the old tree (new module) |
+| `azdls/properties/error_text_tests.rs` `test_send_failure_retry_warnings_redact_the_sas_signature` (round 2) | the same real send failure emits exactly three retry warnings, at WARN, with `retry_after_seconds` `1.0`, `2.0`, `4.0`, each `error` starting `Unexpected (temporary) at stat, context: { url: <redacted stat URL>, `; no captured `tracing` event holds the signature | **red** (no fork warning; §5.5 shows the old `log` lines) |
+| `s3.rs` `test_send_failure_error_text_redacts_an_endpoint_user_info_password` (round 2) | an S3 endpoint `http://user:<password>@127.0.0.1:<closed port>` puts the password in no rendering; the text holds `url: http://user:REDACTED@127.0.0.1:<port>/bucket/key.parquet, `; kind `Unexpected` | **red** |
+| `utils/redact.rs`, 21 tests | the rule of §3.3 and §3.4, user info, punctuation inside a value, the chain shape, the depth bound of 16 (a literal), the interceptor's event, and old-versus-new equality (§4) | not on the old tree (new module) |
+
+Round 2 also made the send-failure test assert the chain: 6 levels (the iceberg error and 5 sources),
+and the last level's text holds `Connection refused`.
 
 **The real path.** `error_text_tests.rs` builds `OpenDalStorage::Azdls` with the production
 `azdls_config_parse` and `AzureSasTokens::from_props`, as `azdls_storage` does, but keeps a handle on the
 operator cache. `route_requests_through` resolves the location through `create_operator`, then
 replaces the one cached operator with the same operator layered with `HttpClientLayer`. The test then
-calls the `Storage` trait (`metadata`, `write_new`). So `create_operator`, the cache, the operator's
+calls the `Storage` trait (`metadata`, `write_new`). The S3 test does the same with
+`s3_config_parse` and a plain `.no_proxy()` client. So `create_operator`, the cache, the operator's
 retry and concurrency layers, OpenDAL's azdls service and reqsign signing, `stat`, and
 `from_opendal_error` are all production code. Only the HTTP client is the test's.
 
@@ -298,38 +369,68 @@ retry and concurrency layers, OpenDAL's azdls service and reqsign signing, `stat
   `with_error_response_context`.
 - **Non-vacuity.** A test that never reached the failure has no URL in its text, so the exact redacted
   URL assertions fail. The host, the path, `sv=2024-01-01` and the key names must survive.
+- **Event capture** (`utils/test_support.rs`, round 2). `ThreadEventCapture::start` installs one global
+  `tracing` subscriber for the test binary, once, and keeps the events of the calling thread.
+  `#[tokio::test]` runs on one thread, so the retry interceptor reports on the test's thread. A first
+  version used `tracing::subscriber::set_default`. It lost the first warning in 2 of 9 runs. The cause
+  was not proven. The likely cause: with one scoped dispatcher, `tracing-core` computes a callsite's
+  interest from the thread that hits it first, and another test thread has no subscriber. With the
+  global subscriber, 15 runs in a row passed. `tracing-subscriber` is not a
+  dependency of this crate and is not used.
 
-### 5.2 Red on old
+### 5.2 Red on old (re-run in round 2)
 
 - The tree is `git archive e727957fe` in scratch (`unit11/oldtree`), built by
-  `unit11/scripts/make_oldtree.py`. It adds this unit's `error_text_tests.rs`, its declaration in
-  `properties.rs`, and the new `utils.rs` test module. The script asserts that the production text of
-  `utils.rs` and `properties.rs`, and all of `storage_impl.rs`, `lib.rs` and `azdls.rs`, equals
-  `e727957fe`, and that `redact.rs` is absent.
+  `unit11/scripts/make_oldtree_r2.py`. It adds this unit's test code: `error_text_tests.rs` and its
+  declaration in `properties.rs`, `utils/test_support.rs` and its declaration in `utils.rs`, and the new
+  test modules of `utils.rs` and `s3.rs`. It also takes the approved `Cargo.toml` and `Cargo.lock` lines,
+  because the event capture needs `tracing`.
+- The script asserts that the production text of `utils.rs`, `s3.rs` and `properties.rs`, and all of
+  `storage_impl.rs`, `lib.rs` and `azdls.rs`, equals `e727957fe`, and that `redact.rs` is absent.
 - It was built in its own target directory (`unit11/tgt-old`). The run printed
-  `Compiling iceberg-storage-opendal v0.9.1 (…/unit11/oldtree/crates/storage/opendal)`.
+  `Compiling iceberg-storage-opendal v0.9.1 (…/unit11/oldtree/crates/storage/opendal)`. The log
+  (`unit11/old-red-r2.log`) is newer than every test file it ran.
 
-Population **101** (the 98 tests of `e727957fe` plus the 3 new tests that compile there). Result:
-**3 red out of 101**: the three tests of §5.1 marked red. Failure text:
+Population **103** (the 98 tests of `e727957fe` plus the 5 new tests that compile there). Result:
+**5 red out of 103**: the five tests of §5.1 marked red. Failure text:
 
 ```
-test_send_failure_error_text_redacts_the_sas_signature … panicked at crates/storage/opendal/src/azdls/properties/error_text_tests.rs:105:9:
+test_send_failure_error_text_redacts_the_sas_signature … panicked at crates/storage/opendal/src/azdls/properties/error_text_tests.rs:94:9:
 the SAS signature is in the error text: Unexpected => Failure in doing io operation, source: Unexpected (persistent) at stat, context: { url: https://myaccount.dfs.core.windows.net/myfs/a.parquet?action=getStatus&sv=2024-01-01&sig=SasSignatureSecret%2Bvalue%3D, called: http_util::Client::send, service: azdls, path: a.parquet } => send http request, source: error sending request for url (https://myaccount.dfs.core.windows.net/myfs/a.parquet?action=getStatus&sv=2024-01-01&sig=SasSignatureSecret%2Bvalue%3D)
 
-test_write_new_conflict_error_text_redacts_the_sas_signature … panicked at crates/storage/opendal/src/azdls/properties/error_text_tests.rs:105:9:
+test_write_new_conflict_error_text_redacts_the_sas_signature … panicked at crates/storage/opendal/src/azdls/properties/error_text_tests.rs:94:9:
 the SAS signature is in the error text: PreconditionFailed => Cannot create abfss://myfs@myaccount.dfs.core.windows.net/a.parquet: file already exists, source: ConditionNotMatch (persistent) at write, context: { uri: https://myaccount.dfs.core.windows.net/myfs/a.parquet?resource=file&sv=2024-01-01&sig=SasSignatureSecret%2Bvalue%3D, service: azdls, path: a.parquet, written: 3 } => the conflict fetcher answers every request with a conflict
 
-test_from_opendal_error_redacts_non_azure_secrets_in_every_rendering_of_the_chain … panicked at crates/storage/opendal/src/utils.rs:110:17:
+test_from_opendal_error_redacts_non_azure_secrets_in_every_rendering_of_the_chain … panicked at crates/storage/opendal/src/utils.rs:97:17:
 AKIDEXAMPLESECRET is in the error text: Unexpected => Failure in doing io operation, source: Unexpected (temporary) at http_util::Client::send, context: { url: https://bucket.s3.us-east-1.amazonaws.com/dir/k.parquet?X-Amz-Credential=AKIDEXAMPLESECRET%2F20240101&X-Amz-Security-Token=S3SESSIONSECRET&X-Amz-Signature=S3SIGNATURESECRET&prefix=dir } => send http request, source: error sending request for url (https://bucket.s3.us-east-1.amazonaws.com/dir/k.parquet?X-Amz-Credential=AKIDEXAMPLESECRET%2F20240101&X-Amz-Security-Token=S3SESSIONSECRET&X-Amz-Signature=S3SIGNATURESECRET&prefix=dir)
+
+test_send_failure_retry_warnings_redact_the_sas_signature … panicked at crates/storage/opendal/src/azdls/properties/error_text_tests.rs:173:5:
+assertion `left == right` failed: [ …hyper_util trace and debug events only… ]
+  left: []
+ right: [Some("1.0"), Some("2.0"), Some("4.0")]
+
+test_send_failure_error_text_redacts_an_endpoint_user_info_password … panicked at crates/storage/opendal/src/s3.rs:394:13:
+the endpoint password is in the error text: Unexpected => Failure in doing io operation, source: Unexpected (persistent) at stat, context: { url: http://user:UserInfoPasswordSecret@127.0.0.1:40121/bucket/key.parquet, called: http_util::Client::send, service: s3, path: key.parquet } => send http request, source: error sending request for url (http://127.0.0.1:40121/bucket/key.parquet)
 ```
+
+The round-1 log cited `:105:9` and `:110:17`. Those lines moved when round 2 moved the helpers to
+`test_support.rs`. The citations above come from the round-2 run.
+
+**Why the retry test is red on old for a missing warning, not a leak.** The old warnings go through
+`log`. This crate cannot name `log` without a new manifest line, which is not approved. So the
+committed test cannot capture them. It fails on old because the fork's `tracing` warning is absent.
+Two more pieces of evidence close the gap:
+
+- Mutant R1 (§6) restores `RetryLayer::new()` on the round-2 tree. The test goes red.
+- §5.5 captures the old `log` lines in scratch.
 
 ### 5.3 Green on the fix
 
-- `cargo test -p iceberg-storage-opendal --all-features --lib`: **119 passed**, that is 98 base tests plus
-  21 new.
-- `--no-default-features --features opendal-azdls`: **76 passed**, that is 55 plus 21.
-- `--no-default-features --features opendal-s3`: **42 passed**. The 19 `utils.rs` and `redact.rs` tests
-  run here. The two Azure tests need `opendal-azdls`.
+- `cargo test -p iceberg-storage-opendal --all-features --lib`: **124 passed**, that is 98 base tests plus
+  26 new (21 in round 1, 5 in round 2).
+- `--no-default-features --features opendal-azdls`: **80 passed**, that is 55 plus 25.
+- `--no-default-features --features opendal-s3`: **46 passed**. The 22 `utils.rs` and `redact.rs` tests
+  and the S3 test run here. The three Azure tests need `opendal-azdls`.
 
 ### 5.4 Header credentials are not in error text
 
@@ -347,6 +448,21 @@ held `SharedKey`, `authorization`, `Authorization`, `x-ms-date`, `x-ms-version` 
   error.
 
 Not checked: bearer-token paths (client secret, workload identity, IMDS), which need a token endpoint.
+
+### 5.5 The retry `log` lines, old and new (scratch only)
+
+`unit11/scripts/log_probe.rs` installs a `log::Log` and the event capture, then runs the real send
+failure. `unit11/scripts/add_log_probe.sh` adds it with a **scratch-only** `log = "0.4"` dev-dependency.
+That line was never in the worktree.
+
+- Old tree (`e727957fe` production, `unit11/log-probe-old.log`): 15 `log` records. Three are
+  `WARN opendal::layers::retry will retry after 1s|2s|4s because: Unexpected (temporary) at stat,
+  context: { url: https://myaccount.dfs.core.windows.net/myfs/a.parquet?action=getStatus&sv=2024-01-01&sig=SasSignatureSecret%2Bvalue%3D, … }`.
+  So 3 records hold the signature. No `tracing` event holds it.
+- Round-2 tree (a copy of the worktree, `unit11/log-probe-new.log`): 12 `log` records, none from
+  `opendal::layers::retry`, none with the signature. Three `tracing` events at WARN, target
+  `iceberg_storage_opendal::utils::redact`, `error` field with `action=REDACTED&sv=2024-01-01&sig=REDACTED`.
+  No event holds the signature.
 
 ## 6. Mutants
 
@@ -396,23 +512,57 @@ Full red lists are in `unit11/mutlogs/results.json`.
 - **M3 leaves `write_new_conflict` green.** Its OpenDAL error has the URL in level 0 and no source.
 - **M6 breaks the non-vacuity check.** The exact-URL assertions of both real-path tests go red.
 
+### 6.1 Round 2 mutants
+
+Same harness, run on a copy of the round-2 worktree (`unit11/newtree`) in its own target directory
+(`unit11/tgt-new2`). Mutants in `unit11/scripts/mutants_r2.py`, logs in `unit11/mutlogs-r2/`. Every
+mutant compiled. Every mutant and restore run printed
+`Compiling iceberg-storage-opendal v0.9.1 (…/unit11/newtree/crates/storage/opendal)`. Every restore run
+gave 124 passed, and the three mutated files matched their pre-run md5 after the runs.
+
+Population: the full `--all-features --lib` suite, **124**. `retry_warnings` is
+`test_send_failure_retry_warnings_redact_the_sas_signature`, `interceptor` is
+`test_retry_interceptor_warns_with_the_delay_and_the_redacted_error`, `s3_user_info` is the S3 real-path
+test, and `user_info` is `test_a_user_info_password_is_redacted_and_the_user_is_kept`.
+
+| Mutant | Result | Red tests |
+|---|---|---|
+| M1 `sig` added to the allowlist (re-run) | 19 red out of 124 | `send_failure`, `retry_warnings`, `write_new_conflict`, `interceptor`, and 15 more `redact.rs` tests |
+| M7 `from_opendal_error` keeps the raw OpenDAL error (re-run) | 4 red out of 124 | `send_failure`, `s3_user_info`, `non_azure`, `old_vs_new` |
+| K1 `MAX_SOURCE_DEPTH` 16 → 3 (Critic) | 2 red out of 124 | `send_failure` (chain depth 6), `test_redacted_error_stops_at_sixteen_levels` |
+| K2 `)`, `,`, `;`, `'`, `]`, `}` end a URL (Critic) | 1 red out of 124 | `test_punctuation_inside_a_value_stays_redacted` |
+| R1 `RetryLayer::new()` without `with_notify` (round-1 code) | 1 red out of 124 | `retry_warnings` |
+| R2 the interceptor logs the raw error (`error = %error`) | 2 red out of 124 | `retry_warnings`, `interceptor` |
+| R3 the interceptor drops `retry_after_seconds` | 2 red out of 124 | `retry_warnings`, `interceptor` |
+| R4 the interceptor logs at INFO | 2 red out of 124 | `retry_warnings`, `interceptor` |
+| U1 a user-info password is kept | 2 red out of 124 | `s3_user_info`, `user_info` |
+| U2 a bare user (`myfs@`) is redacted | 2 red out of 124 | `test_a_url_without_a_query_is_unchanged`, `user_info` |
+| M6 host and path redacted (re-anchored for `push_redacted_location`) | 22 red out of 124 | `send_failure`, `retry_warnings`, `write_new_conflict`, `non_azure`, and 18 `redact.rs` tests |
+
+In round 1, K1 and K2 survived 0 out of 119 (the Critic's run). Round 2 kills both. The other round-1
+mutants (M2-M5c, M8-M15) target code that round 2 did not change. They were not re-run.
+
 ## 7. Gates
+
+Round 2 re-ran every gate on the round-2 worktree. Round 1 gave the same exits with 119, 76 and 42
+passed.
 
 | Gate | Exit |
 |---|---|
-| `cargo test -p iceberg-storage-opendal --all-features --lib` | 0 (119 passed) |
-| `cargo test -p iceberg-storage-opendal --no-default-features --features opendal-azdls --lib` | 0 (76 passed; 2 warnings, both in untouched code: `storage_impl.rs:206` unused `use super::*`, `utils.rs:22` unused `is_truthy`) |
-| `cargo test -p iceberg-storage-opendal --no-default-features --features opendal-s3 --lib` | 0 (42 passed; 1 warning, `storage_impl.rs:206`, untouched) |
-| `make check` (fmt, clippy `--all-targets --all-features --workspace -D warnings`, taplo, machete, agent-artifact, matrix-anchor, comment-block, file-size, lock-align script tests) | 0 |
+| `cargo test -p iceberg-storage-opendal --all-features --lib` | 0 (124 passed) |
+| `cargo test -p iceberg-storage-opendal --no-default-features --features opendal-azdls --lib` | 0 (80 passed; 2 warnings, both in untouched code: `storage_impl.rs:206` unused `use super::*`, `utils.rs:25` unused `is_truthy`) |
+| `cargo test -p iceberg-storage-opendal --no-default-features --features opendal-s3 --lib` | 0 (46 passed; 1 warning, `storage_impl.rs:206`, untouched) |
+| `make check` (fmt, clippy `--all-targets --all-features --workspace -D warnings`, taplo, machete, agent-artifact, matrix-anchor, comment-block, file-size, lock-align script tests) | 0 (`cargo-machete didn't find any unused dependencies`) |
 | `make check-matrix-anchors` | 0 |
 | `typos` | 0 |
 | `cargo deny check` (not part of `make check`) | 0 (`advisories ok, bans ok, licenses ok, sources ok`) |
 | `cargo check --workspace --no-default-features` | 0 |
 | `git diff --check`, and `git diff --cached --check` with the new files staged | 0 |
+| `git diff 6540d0961 -- Cargo.lock` | the one added line `"tracing",` |
 
 Every cargo command ran under `taskset -c 16-31` with `-j8` (or `CARGO_BUILD_JOBS=8` for `make`) and
 `CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never`. The worktree's runs used its own `target/`. The old tree used
-`unit11/tgt-old`.
+`unit11/tgt-old`. The round-2 mutants used `unit11/tgt-new2`.
 
 The crate's integration targets need Docker and do not touch this path. They were not run.
 
@@ -421,24 +571,48 @@ refused connection (reqwest) and an error from the HTTP client (the conflict fet
 
 ## 8. Found, not fixed
 
-- **OpenDAL's retry warning logs the raw error (security, logs).** OpenDAL 0.55
-  `layers/retry.rs:269`, `DefaultRetryInterceptor::intercept`, logs
-  `warn!(target: "opendal::layers::retry", "will retry after {}s because: {}", …, err)` through the
-  `log` crate. The fork's `finish_operator` uses `RetryLayer::new()`, so this interceptor runs. It runs
-  on the original error, before the conversion. So a temporary send failure writes the full URL, with
-  the SAS `sig`, to any `log` (or `tracing-log`) subscriber, once per retry. The fix is
-  `RetryLayer::new().with_notify(…)` with an interceptor that logs `RedactedError`. This crate has no
-  `log` or `tracing` dependency, so that needs an owner-approved `Cargo.toml` change, or an approved
-  decision to drop the warning. Not done here.
+- **Fixed in round 2** (kept here for the record): OpenDAL's retry warning logged the raw error through
+  `log` (§3.6, §4.1), and a user-info password escaped the redaction (§3.3).
 - **Java's send-failure exception text is not decoded** (§2.5). The HTTP client jars are not on disk.
-- **User info is kept.** A URL such as `https://user:password@host/` keeps `user:password`. Java's
-  sanitizer drops user info. No backend in this crate puts credentials there. Not checked: whether an
-  endpoint that a user configures with user info reaches error text.
-- **A URL written without `://`** is not recognized. Examples: a bare query string, or a
-  `url::Url` `Debug` struct (`query: Some("…")`). No `Display` in the chains of §4 prints either. The
-  old `{:#?}` did print reqwest's URL as a quoted string, but that rendering now holds only redacted
-  messages.
+- **Leak shapes no current renderer produces.** The redactor does not cover these. Each is unreachable
+  today for the reason given.
+  - Shared with Java, whose `QueryParameterIterator` also splits only on `&` (§2.2):
+    - `?sv=1;sig=S`: the value of the allowed name `sv` is `1;sig=S`, so it is kept.
+    - `?sv=1?sig=S`: the second `?` is inside the value of `sv`, so it is kept.
+    - `?prefix=https://b/?sig=S`: `prefix` is allowed, and a URL inside a value is not scanned again.
+
+    The first two need a SAS string with `;` or a second `?`. Azure issues SAS strings joined by `&`, and
+    reqsign appends the configured string as is (`azure/storage/signer.rs:61`). So only a malformed,
+    user-supplied token reaches them, and Java keeps them too. The third needs `://` in a `prefix`
+    value. OpenDAL builds the S3 `prefix` and the azdls `directory` with `percent_encode_path`
+    (`raw/http_util/uri.rs:36-55`; `services/s3/core.rs:723`, `services/azdls/core.rs:345`). That set
+    encodes `:`, `?` and `=`, so the value holds `%3A//`, not `://`.
+  - Text without `://`: a bare query string, or a `url::Url` `Debug` struct (`query: Some("…")`). No
+    `Display` in the chains of §4 prints either.
+  - `https:\/\/`, a JSON-escaped URL. No rendering in §4 holds one.
+  - A raw `"` in the path ends the URL early, so a query after it is not redacted. `http::Uri` accepts a
+    raw `"` in a path (http 1.5 `uri/path.rs:435`), but OpenDAL percent-encodes `"` in every path it
+    builds.
+  - Whitespace inside a value ends the URL early, so the rest of the value shows. `http::Uri` rejects
+    whitespace in a query (`uri/path.rs`, `build_query_map`), and `url::Url` percent-encodes it.
+- **Over-redaction** (§4): a `}`, `]`, `'`, `;`, `\`, `.` or `!` directly after a redacted value is
+  dropped with it. Recorded, not changed.
 - **OpenDAL's `censor_sas_uri` matches `sig=` with case** (`raw/azure.rs`, `starts_with("sig=")`). This
   unit covers its output in error text. Recorded only.
 - **Other HTTP clients in the workspace.** The REST, Glue and S3 Tables catalogs build their own errors.
   This unit covers only errors converted from OpenDAL. They were not swept.
+
+## 9. Round 2 (Critic follow-ups)
+
+The independent Critic converged on `6540d0961` with no S1 or S2. Round 2 is a new commit on top.
+
+| Item | Done |
+|---|---|
+| S3-1 retry log leaks `sig` | `RedactingRetryInterceptor` via `RetryLayer::with_notify` (§3.6); `lib.rs` net 0 lines; `tracing` approved (header); real-path test `retry_warnings` and unit test `interceptor`; red on old (§5.2), scratch `log` proof (§5.5), mutants R1-R4 (§6.1) |
+| S3-2 user-info password | `push_redacted_location` writes `user:REDACTED@`, keeps a bare user (§3.3); S3 real-path test red on old (§5.2); unit test; mutants U1, U2 |
+| S3-3 punctuation inside a value | `test_punctuation_inside_a_value_stays_redacted`, with `sig=a,b)c;d'e]f}g`, `sig=SEC,RETI, next` and two context cases; K2 now 1 red out of 124 |
+| S3-4 depth bound and real chain depth | `test_redacted_error_stops_at_sixteen_levels` uses literals 20, 16 and `level 15`; the send-failure test asserts 6 levels and `Connection refused` in the last; K1 now 2 red out of 124 |
+| S4-1 stale red-on-old | re-run on a fresh old tree; citations `:94:9`, `:97:17`, `:173:5`, `:394:13` (§5.2) |
+| S4-2 Java statements | §2.2 and §3.4 now say Java drops user info and the fragment only when the query is non-empty |
+| S4-3 "all other text unchanged" | corrected: over-redaction note in §4, and in R131 |
+| S4-4 unreachable leak shapes | listed with reasons in §8 |

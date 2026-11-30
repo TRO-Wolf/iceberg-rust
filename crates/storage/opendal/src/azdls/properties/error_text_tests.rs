@@ -16,8 +16,7 @@
 // under the License.
 
 use std::collections::HashMap;
-use std::error::Error as StdError;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -26,9 +25,13 @@ use iceberg::io::Storage;
 use opendal::Buffer;
 use opendal::layers::HttpClientLayer;
 use opendal::raw::{HttpBody, HttpClient, HttpFetch};
+use tracing::Level;
 
 use super::{AzureSasTokens, azdls_config_parse};
 use crate::azdls::{AzureStoragePath, AzureStorageScheme};
+use crate::utils::test_support::{
+    ThreadEventCapture, closed_local_port, error_chain_texts, error_renderings,
+};
 use crate::{OpenDalStorage, OperatorCache};
 
 const ACCOUNT_HOST: &str = "myaccount.dfs.core.windows.net";
@@ -74,28 +77,16 @@ fn route_requests_through(
     }
 }
 
-fn closed_local_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind an ephemeral local port")
-        .local_addr()
-        .expect("the listener has a local address")
-        .port()
-}
-
-fn renderings(error: &iceberg::Error) -> Vec<String> {
-    let mut renderings = vec![
-        format!("{error}"),
-        format!("{error:?}"),
-        format!("{error:#?}"),
-    ];
-    let mut level = error.source();
-    while let Some(source) = level {
-        renderings.push(format!("{source}"));
-        renderings.push(format!("{source:?}"));
-        renderings.push(format!("{source:#?}"));
-        level = source.source();
-    }
-    renderings
+fn refused_connection_client() -> HttpClient {
+    let client = reqwest::Client::builder()
+        .resolve(
+            ACCOUNT_HOST,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, closed_local_port())),
+        )
+        .no_proxy()
+        .build()
+        .expect("the test http client builds");
+    HttpClient::with(client)
 }
 
 fn assert_signature_is_in_no_rendering(renderings: &[String]) {
@@ -126,21 +117,13 @@ impl HttpFetch for ConflictFetcher {
 #[tokio::test]
 async fn test_send_failure_error_text_redacts_the_sas_signature() {
     let (storage, operator_cache) = storage_with_operator_cache();
-    let client = reqwest::Client::builder()
-        .resolve(
-            ACCOUNT_HOST,
-            SocketAddr::from((Ipv4Addr::LOCALHOST, closed_local_port())),
-        )
-        .no_proxy()
-        .build()
-        .expect("the test http client builds");
-    route_requests_through(&storage, &operator_cache, HttpClient::with(client));
+    route_requests_through(&storage, &operator_cache, refused_connection_client());
 
     let Err(error) = storage.metadata(LOCATION).await else {
         panic!("nothing listens on the resolved port, so the stat must fail");
     };
 
-    let renderings = renderings(&error);
+    let renderings = error_renderings(&error);
     assert_signature_is_in_no_rendering(&renderings);
     let display = &renderings[0];
     assert!(
@@ -153,8 +136,59 @@ async fn test_send_failure_error_text_redacts_the_sas_signature() {
         )),
         "{display}"
     );
+    let chain = error_chain_texts(&error);
+    assert_eq!(chain.len(), 6, "{chain:#?}");
+    assert!(
+        chain
+            .last()
+            .is_some_and(|os_error| os_error.contains("Connection refused")),
+        "{chain:#?}"
+    );
     assert_eq!(error.kind(), ErrorKind::Unexpected);
     assert!(!error.retryable());
+}
+
+#[tokio::test]
+async fn test_send_failure_retry_warnings_redact_the_sas_signature() {
+    let (storage, operator_cache) = storage_with_operator_cache();
+    route_requests_through(&storage, &operator_cache, refused_connection_client());
+    let capture = ThreadEventCapture::start();
+
+    let metadata = storage.metadata(LOCATION).await;
+
+    assert!(metadata.is_err(), "nothing listens on the resolved port");
+    let events = capture.events();
+    assert!(
+        !format!("{events:?}").contains(SAS_SIGNATURE_SECRET),
+        "the SAS signature is in a tracing event: {events:#?}"
+    );
+    let retry_warnings: Vec<_> = events
+        .iter()
+        .filter(|event| event.target.starts_with("iceberg_storage_opendal"))
+        .collect();
+    let retry_delays: Vec<_> = retry_warnings
+        .iter()
+        .map(|event| event.fields.get("retry_after_seconds").map(String::as_str))
+        .collect();
+    assert_eq!(
+        retry_delays,
+        vec![Some("1.0"), Some("2.0"), Some("4.0")],
+        "{events:#?}"
+    );
+    for warning in retry_warnings {
+        assert_eq!(warning.level, Level::WARN);
+        let error = warning
+            .fields
+            .get("error")
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(
+            error.starts_with(&format!(
+                "Unexpected (temporary) at stat, context: {{ url: {REDACTED_STAT_URL}, "
+            )),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -167,7 +201,7 @@ async fn test_write_new_conflict_error_text_redacts_the_sas_signature() {
         .await
         .expect_err("the conflict fetcher refuses the create");
 
-    let renderings = renderings(&error);
+    let renderings = error_renderings(&error);
     assert_signature_is_in_no_rendering(&renderings);
     let display = &renderings[0];
     assert!(
