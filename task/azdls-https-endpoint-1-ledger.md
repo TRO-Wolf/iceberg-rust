@@ -128,9 +128,14 @@ So `abfs` and `abfss` get the same `https://<host>` endpoint, and so do `wasb` a
 
 Java passes a non-empty value verbatim to `builder.endpoint(String)` (§2.2). The value is used as an
 endpoint, not parsed as a connection string. So a user who sets it to an `http://…` URL gets that URL.
-This is the only route to a non-`https` endpoint in Java, and it is explicit configuration. What the
-Azure SDK does with the value's scheme was not decoded. The fork still ignores these keys (R131 residue
-(d)).
+This is the only route to a non-`https` endpoint in Java, and it is explicit configuration. The Critic
+decoded the SDK side (`azure-storage-file-datalake` 12.24.1, `unit7-critic/jars-sdk`):
+`DataLakeFileSystemClientBuilder.endpoint(String)` rewrites `.blob.` to `.dfs.`
+(`DataLakeImplUtils.endpointToDesiredEndpoint`, offsets 0-8), then parses the value as a
+`java.net.URL`, and `BuilderHelper.getEndpoint` keeps that URL's own scheme. So an `http://…` value
+gives Java a plain-http endpoint, and a real `DefaultEndpointsProtocol=…` connection string throws
+`IllegalArgumentException("The Azure Storage Datalake endpoint url is malformed.")`. The fork still
+ignores these keys (R131 residue (d)).
 
 ### 2.6 What the fork must do
 
@@ -199,6 +204,9 @@ reads the scheme, which is a coupling the #392 design avoids.
 **Behaviour change.** With no configured endpoint, `abfs://` and `wasb://` locations now use TLS. The
 endpoint is `https://<account>.dfs.<suffix>`, on port 443. Before, it was `http://`, on port 80.
 `abfss://` and `wasbs://` do not change. A configured `AzdlsConfig.endpoint` is used as before.
+`abfs` and `wasb` traffic now follows `HTTPS_PROXY` rather than `HTTP_PROXY`, because reqwest 0.12's
+default client reads the proxy environment variables by URL scheme. Java's SDK does the same for
+`https`, so this is not a parity change.
 
 **What relies on plain-http `abfs` or `wasb` in this repo.** Nothing:
 
@@ -413,6 +421,33 @@ before reqwest.
 - **Java's vended SAS policy does not require https** (`AzureSasCredentialPolicy(credential, false)`,
   §2.4). Java's endpoint is `https` anyway unless a per-host connection string says otherwise. Recorded
   only.
+- **Where the recorder stops matching the wire.** `RecordingFetcher` sees the request before reqwest
+  runs `Url::from_str`, which removes `.` and `..` path segments. The Critic's TLS probe (a real https
+  request to a local `openssl s_server`) showed the recorder keep
+  `/myfs/../otherfs/a.parquet` while the decrypted request line was `/otherfs/a.parquet`. For every
+  other request the tests make, including the SAS value with `%3A`, `%2B`, `+`, `/` and `%3D`, the
+  recorder and the decrypted wire matched byte for byte. No current test uses a dot-segment path, so no
+  assertion is weaker. See the next item for why this matters beyond the tests.
+- **(R131) Dot segments escape the container (security, on `main` since AZDLS-RELATIVE-PATH-1).** The
+  same probe shows an operator built for filesystem `myfs` sending its request to `/otherfs/a.parquet`
+  for the location `abfs://myfs@myaccount.dfs.core.windows.net/../otherfs/a.parquet`. The object key
+  keeps `..` (as Java's raw path does), OpenDAL does not resolve it, and reqwest resolves it after
+  signing. With a shared key and a `/./` path the fork signs one path and sends another. Any check that
+  trusts a location's string prefix can therefore be bypassed into another container. Java's behaviour
+  after `ADLSLocation` (the SDK and its HTTP client) was not decoded. This needs its own unit, with a
+  sweep of the other OpenDAL HTTP backends.
 - **Stale text in earlier ledgers.** AZDLS-OPERATOR-CACHE-KEY-1 §4 ("`abfs` vs `abfss`… `http` vs
   `https`") and AZDLS-SAS-TOKEN-SCOPE-1 §5.1 (the proxy observable) describe the tree before this unit.
   They are dated records and were not edited. This ledger supersedes them on those two points.
+
+## 9. Critic follow-ups (orchestrator)
+
+The independent Critic converged with one S3 and three S4 notes, plus one finding outside the diff.
+The orchestrator applied them in the ledger and R131 only; no code changed:
+
+- **S3-1:** §8 now names where the recorder stops matching the wire (dot segments).
+- **S4-1:** §4 now states the `HTTPS_PROXY` effect.
+- **S4-2:** §2.5 now cites the Critic's SDK decode of `endpoint(String)`.
+- **S4-3:** accepted as is; §8 already says this ledger supersedes the two older remarks.
+- **Outside the diff:** the dot-segment container escape is recorded in §8 and in R131 as a named
+  residue, for its own unit.
