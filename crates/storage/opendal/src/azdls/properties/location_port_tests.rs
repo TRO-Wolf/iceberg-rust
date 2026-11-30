@@ -21,9 +21,10 @@ use std::sync::{Arc, Mutex};
 use iceberg::ErrorKind;
 use iceberg::io::Storage;
 use opendal::raw::{HttpBody, HttpClient, HttpFetch};
+use opendal::services::AzdlsConfig;
 use opendal::{Buffer, Operator};
 
-use super::{AzureSasTokens, azdls_config_parse};
+use super::{AzureSasTokens, azdls_config_parse, config_for_location};
 use crate::azdls::{AzureStoragePath, AzureStorageScheme};
 use crate::utils::wire_test_support::{WireListener, plain_http_client, route_cached_operators};
 use crate::{OpenDalStorage, OperatorCache};
@@ -478,52 +479,159 @@ async fn test_global_sas_token_never_goes_to_a_location_with_a_port() {
     );
 }
 
-#[tokio::test]
-async fn test_account_key_without_account_name_fails_closed_for_a_location_with_a_port() {
-    let (storage, operator_cache) = storage_from_props(AzureStorageScheme::Abfss, &[
+const LOCAL_TENANT: &str = "local-tenant";
+
+const LOCAL_BEARER_TOKEN: &str = "local-bearer-token";
+
+fn local_token_response(request_line: &str) -> Option<(&'static str, String)> {
+    request_line
+        .starts_with(&format!("POST /{LOCAL_TENANT}/oauth2/v2.0/token "))
+        .then(|| {
+            (
+                "application/json",
+                format!("{{\"expires_in\":3600,\"access_token\":\"{LOCAL_BEARER_TOKEN}\"}}"),
+            )
+        })
+}
+
+fn account_key_and_local_bearer_props(token_listener: &WireListener) -> Vec<(String, String)> {
+    vec![
         prop("adls.account-key", SHARED_KEY),
-        sas_token(&format!("{ACCOUNT_HOST}:9443"), "port-token"),
-    ]);
-    for authority_suffix in [":8443", ":443"] {
-        let location = location_with(authority_suffix, "a.parquet");
+        prop("adls.tenant-id", LOCAL_TENANT),
+        prop("adls.client-id", "local-client"),
+        prop("adls.client-secret", "local-client-secret"),
+        prop(
+            "adls.authority-host",
+            format!("http://{}", token_listener.address()),
+        ),
+    ]
+}
 
-        let error = storage
-            .create_operator(&location)
-            .expect_err("the account key must not lose its account name");
+fn local_token_request_line() -> String {
+    format!("POST /{LOCAL_TENANT}/oauth2/v2.0/token HTTP/1.1")
+}
 
-        assert_eq!(error.kind(), ErrorKind::DataInvalid, "{location:?}");
-        assert!(
-            error.message().contains(&format!(
-                "adls.account-key needs adls.account-name for {ACCOUNT_HOST}{authority_suffix}, \
-                 because the location has a port."
-            )),
-            "{error}"
-        );
-    }
-    let empty_port = location_with(":", "a.parquet");
+fn is_signed_with_shared_key(head: &str) -> bool {
+    head.to_ascii_lowercase()
+        .contains("\r\nauthorization: sharedkey myaccount:")
+}
+
+fn is_signed_with_local_bearer_token(head: &str) -> bool {
+    head.contains(&format!(
+        "\r\nauthorization: Bearer {LOCAL_BEARER_TOKEN}\r\n"
+    ))
+}
+
+#[tokio::test]
+async fn test_location_port_keeps_the_shared_key_account_of_its_portless_twin() {
+    let port_listener = WireListener::start();
+    let decoy = WireListener::start();
+    let token_listener = WireListener::start_with(local_token_response);
+    let port = port_listener.address().port();
+    let (storage, operator_cache) = storage_from_props(
+        AzureStorageScheme::Abfss,
+        &account_key_and_local_bearer_props(&token_listener),
+    );
+    let ported = location_with(&format!(":{port}"), "a.parquet");
     let portless = location_with("", "b.parquet");
-    let with_sas_token = location_with(":9443", "c.parquet");
-    let recorder = RequestForwarder::default();
-    route_locations(&storage, &operator_cache, &recorder, &[
-        empty_port.as_str(),
-        portless.as_str(),
-        with_sas_token.as_str(),
+    let empty_port = location_with(":", "c.parquet");
+    let locations = [ported.as_str(), portless.as_str(), empty_port.as_str()];
+    let forwarder = RequestForwarder::to_listeners(&decoy);
+    route_locations(&storage, &operator_cache, &forwarder, &locations);
+
+    stat_each(&storage, &locations).await;
+
+    assert_eq!(port_listener.request_lines(), [head_line(
+        "a.parquet",
+        None
+    )]);
+    assert_eq!(decoy.request_lines(), [
+        head_line("b.parquet", None),
+        head_line("c.parquet", None)
     ]);
-
-    stat_each(&storage, &[
-        empty_port.as_str(),
-        portless.as_str(),
-        with_sas_token.as_str(),
-    ])
-    .await;
-
-    let heads = recorder.request_heads();
-    for head in &heads[..2] {
-        assert!(
-            head.to_ascii_lowercase()
-                .contains("\r\nauthorization: sharedkey myaccount:"),
-            "{head}"
-        );
+    let heads = forwarder.request_heads();
+    assert_eq!(heads.len(), 3, "{heads:?}");
+    for head in &heads {
+        assert!(is_signed_with_shared_key(head), "{head}");
     }
-    assert!(heads[2].contains("sig=port-token"), "{}", heads[2]);
+    assert_eq!(token_listener.request_lines(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn test_location_port_on_an_unknown_suffix_infers_no_account_as_its_portless_twin() {
+    let token_listener = WireListener::start_with(local_token_response);
+    let (storage, operator_cache) = storage_from_props(
+        AzureStorageScheme::Abfss,
+        &account_key_and_local_bearer_props(&token_listener),
+    );
+    let ported = "abfss://myfs@myaccount.dfs.example.invalid:8443/a.parquet";
+    let portless = "abfss://myfs@myaccount.dfs.example.invalid/b.parquet";
+    let recorder = RequestForwarder::default();
+    route_locations(&storage, &operator_cache, &recorder, &[ported, portless]);
+
+    stat_each(&storage, &[ported, portless]).await;
+
+    assert_eq!(recorder.request_lines(), [
+        "HEAD https://myaccount.dfs.example.invalid:8443/myfs/a.parquet?action=getStatus HTTP/1.1",
+        "HEAD https://myaccount.dfs.example.invalid/myfs/b.parquet?action=getStatus HTTP/1.1",
+    ]);
+    for head in recorder.request_heads() {
+        assert!(is_signed_with_local_bearer_token(&head), "{head}");
+        assert!(!is_signed_with_shared_key(&head), "{head}");
+    }
+    assert_eq!(token_listener.request_lines(), [
+        local_token_request_line(),
+        local_token_request_line()
+    ]);
+}
+
+#[tokio::test]
+async fn test_location_port_leaves_a_configured_endpoint_to_its_own_account_inference() {
+    let token_listener = WireListener::start_with(local_token_response);
+    let props: HashMap<String, String> = account_key_and_local_bearer_props(&token_listener)
+        .into_iter()
+        .collect();
+    let operator_cache = OperatorCache::default();
+    let storage = OpenDalStorage::Azdls {
+        configured_scheme: AzureStorageScheme::Abfss,
+        config: Arc::new(AzdlsConfig {
+            endpoint: Some("https://storage-proxy.core.windows.net".to_string()),
+            ..azdls_config_parse(props).expect("azure properties parse")
+        }),
+        sas_tokens_by_host: AzureSasTokens::default(),
+        operator_cache: operator_cache.clone(),
+    };
+    let ported = location_with(":8443", "a.parquet");
+    let recorder = RequestForwarder::default();
+    route_locations(&storage, &operator_cache, &recorder, &[ported.as_str()]);
+
+    stat_each(&storage, &[ported.as_str()]).await;
+
+    assert_eq!(recorder.request_lines(), [
+        "HEAD https://storage-proxy.core.windows.net/myfs/a.parquet?action=getStatus HTTP/1.1"
+    ]);
+    let head = &recorder.request_heads()[0];
+    assert!(is_signed_with_local_bearer_token(head), "{head}");
+    assert!(!is_signed_with_shared_key(head), "{head}");
+    assert_eq!(token_listener.request_lines(), [local_token_request_line()]);
+}
+
+#[test]
+fn test_location_port_never_replaces_a_configured_account_name() {
+    let path = location_with(":8443", "a.parquet")
+        .parse::<AzureStoragePath>()
+        .expect("the location parses");
+    let config = AzdlsConfig {
+        account_name: Some("configuredaccount".to_string()),
+        account_key: Some(SHARED_KEY.to_string()),
+        ..Default::default()
+    };
+
+    let location_config = config_for_location(&config, &AzureSasTokens::default(), &path)
+        .expect("the operator config builds");
+
+    assert_eq!(
+        location_config.account_name.as_deref(),
+        Some("configuredaccount")
+    );
 }

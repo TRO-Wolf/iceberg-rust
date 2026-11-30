@@ -33,6 +33,12 @@ const ADLS_SAS_TOKEN_HOST_PREFIX: &str = "adls.sas-token.";
 
 const PUBLIC_CLOUD_ENDPOINT_SUFFIX: &str = "core.windows.net";
 
+const ACCOUNT_INFERENCE_ENDPOINT_SUFFIXES: [&str; 3] = [
+    PUBLIC_CLOUD_ENDPOINT_SUFFIX,
+    "core.usgovcloudapi.net",
+    "core.chinacloudapi.cn",
+];
+
 /// Parses adls.* prefixed configuration properties.
 pub(crate) fn azdls_config_parse(mut properties: HashMap<String, String>) -> Result<AzdlsConfig> {
     let mut config = AzdlsConfig::default();
@@ -148,35 +154,22 @@ pub(super) fn config_for_location(
         Some(token) if config.endpoint.is_none() => Some(token.to_string()),
         _ => global_sas_token(config, path, &host)?,
     };
-    ensure_account_key_has_account_name(config, path, &host, sas_token.is_some())?;
     Ok(AzdlsConfig {
         sas_token,
+        account_name: shared_key_account_name(config, path),
         ..config.clone()
     })
 }
 
-fn ensure_account_key_has_account_name(
-    config: &AzdlsConfig,
-    path: &AzureStoragePath,
-    host: &str,
-    has_sas_token: bool,
-) -> Result<()> {
-    let is_account_inferred_from_endpoint =
-        config.endpoint.is_some() || path.endpoint_port().is_none();
-    if has_sas_token
-        || is_account_inferred_from_endpoint
-        || config.account_name.is_some()
-        || config.account_key.is_none()
-    {
-        return Ok(());
+fn shared_key_account_name(config: &AzdlsConfig, path: &AzureStoragePath) -> Option<String> {
+    let is_inference_lost_to_the_port = config.account_name.is_none()
+        && config.endpoint.is_none()
+        && path.endpoint_port().is_some()
+        && ACCOUNT_INFERENCE_ENDPOINT_SUFFIXES.contains(&path.endpoint_suffix.as_str());
+    if is_inference_lost_to_the_port {
+        return Some(path.account_name.clone());
     }
-    Err(Error::new(
-        ErrorKind::DataInvalid,
-        format!(
-            "Storage::Azdls: {ADLS_ACCOUNT_KEY} needs {ADLS_ACCOUNT_NAME} for {host}, \
-             because the location has a port."
-        ),
-    ))
+    config.account_name.clone()
 }
 
 fn global_sas_token(

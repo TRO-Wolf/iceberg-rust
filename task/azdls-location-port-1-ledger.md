@@ -22,7 +22,8 @@
 **Ledger id:** `AZDLS-LOCATION-PORT-1-2026-11-30`
 **Branch:** `fix/azdls-location-port`, cut from `529b6c1bd`. That commit is the head of
 `fix/storage-dot-segment-escape` (PR #397), stacked on #396, #394 and #393. None is merged. Review the
-unit as `git diff 529b6c1bd..HEAD`.
+unit as `git diff 529b6c1bd..HEAD`. Round 1 is `699646ff1`. Round 2 (§11) is the commit after it: it
+replaces decision 11 by the coordinator's ruling.
 **Matrix:** row R131 (FileIO), status unchanged (✅). Residue (e) of AZDLS-OPERATOR-CACHE-KEY-1 is fixed.
 **Files:**
 
@@ -30,8 +31,8 @@ unit as `git diff 529b6c1bd..HEAD`.
 |---|---|---|
 | `crates/storage/opendal/src/azdls.rs` | 966 → 775 | `AzureStoragePath.port`; `as_endpoint` adds the port; `split_raw_authority` and `raw_location_port`; two test literals get `port: None`; the endpoint and cache tests move out (below) |
 | `crates/storage/opendal/src/azdls/endpoint_tests.rs` | new → 254 | the 228 test lines that followed `test_azure_storage_path_endpoint` in `azdls.rs`, moved verbatim (4-space dedent, checked by script), plus header and imports |
-| `crates/storage/opendal/src/azdls/properties.rs` | 893 → 933 | `host()` adds the port; the global-token pin needs no port; the account-key check; one advice branch; declares the test module |
-| `crates/storage/opendal/src/azdls/properties/location_port_tests.rs` | new → 529 | the 9 tests of §5 |
+| `crates/storage/opendal/src/azdls/properties.rs` | 893 → 933 (round 1) → 926 | `host()` adds the port; the global-token pin needs no port; one advice branch; declares the test module; round 2 replaces the account-key rejection with `shared_key_account_name` |
+| `crates/storage/opendal/src/azdls/properties/location_port_tests.rs` | new → 529 (round 1) → 637 | the 12 tests of §5.3 (round 2 removes one and adds four) |
 | `docs/parity/GAP_MATRIX.md`, this ledger | | one dated R131 sentence; this record |
 
 `lib.rs` is unchanged and stays at its 1862 ceiling. Every changed `.rs` file is under the default
@@ -181,17 +182,23 @@ unit 12. The decisions below apply that ruling to each case.
     for that one portless host, so it now also needs `port` to be absent. With an endpoint set in
     `AzdlsConfig` the pin is unchanged (account only): every request goes to the configured endpoint, and
     the location's port does not choose a destination.
-11. **Account key without account name (a decision outside the brief, flagged).** OpenDAL infers the
-    shared-key account from the endpoint (`raw/azure.rs` 89-109: the text before the first `.`, only when
-    the rest is one of three known suffixes). Read from source, not run: with a port the rest is
-    `core.windows.net:8443`, so nothing is inferred, and reqsign falls through from the shared key to the
-    client secret, workload identity and IMDS (`reqsign` 0.16.5 `azure/storage/loader.rs` 45-76). Java
-    never infers an account (§2.3). Rather than let a port change the credential silently, the fork now
-    fails `DataInvalid` when all of these hold: no configured endpoint, a non-empty port, no
-    `adls.account-name`, an `adls.account-key`, and no SAS token chosen for the location. The message is
-    `Storage::Azdls: adls.account-key needs adls.account-name for <host>, because the location has a
-    port.` The orchestrator may prefer to let the credential fall through instead; that is a one-line
-    revert of the call.
+11. **Account key without account name (coordinator ruling, round 2).** OpenDAL infers the
+    shared-key account from the endpoint (`opendal` 0.55.0 `raw/azure.rs` 89-109): the text before the
+    first `.`, only when the text after the service label is `core.windows.net`,
+    `core.usgovcloudapi.net` or `core.chinacloudapi.cn`. With a port that text is
+    `core.windows.net:8443`, so OpenDAL infers nothing, and reqsign falls through from the shared key to
+    the client secret, workload identity and IMDS (`reqsign` 0.16.5 `azure/storage/loader.rs` 45-76).
+    **Ruling:** a location with a port behaves exactly like its portless twin for this inference: no new
+    error and no credential change. `shared_key_account_name` sets the operator's account name to the
+    location's account when all of these hold: no `adls.account-name`, no configured endpoint, a
+    non-empty port, and a location suffix in `ACCOUNT_INFERENCE_ENDPOINT_SUFFIXES` (the same three
+    suffixes, one constant beside `PUBLIC_CLOUD_ENDPOINT_SUFFIX`). Otherwise the operator gets the
+    configured account name, or none, as before. An unknown suffix keeps its portless behaviour: no
+    inference. A configured endpoint stays with OpenDAL's inference from that endpoint. For a portless
+    location or an empty port, OpenDAL infers the same account the fork would set, so the port condition
+    leaves those to OpenDAL and changes no output. Java never infers an account (§2.3); this is the
+    fork-only convenience made independent of the port. Round 1 rejected the case with `DataInvalid`
+    instead; round 2 removes that rejection.
 12. **Kept.** #393: the per-host key is the exact prefix plus the host; an empty value is absent; a
     configured endpoint disables per-host keys. #394: every location endpoint is `https`; a configured
     endpoint is used as configured. #396: every location in an error message goes through
@@ -210,10 +217,11 @@ a wrong account now reports the scheme. Both are `DataInvalid`, and the message 
   `raw_path_after_authority` calls `split_raw_authority`. `as_endpoint` appends `:<port>` from
   `endpoint_port()`, which is the port when it is not empty.
 - `properties.rs`: `host()` appends `:<port>` when `port` is `Some`, empty included.
-  `global_sas_token` pins on `port.is_none()`. `ensure_account_key_has_account_name` is decision 11.
+  `global_sas_token` pins on `port.is_none()`. `shared_key_account_name` is decision 11; its result is
+  the `account_name` of the per-location config that `config_for_location` returns.
   `unpinned_global_sas_token_advice` has a port branch: "It never goes to a location with a port."
 - **Cache soundness.** The key is still the struct the build reads. The build reads `port` through
-  `as_endpoint`, `host()`, the pin and the account-key check, so the key holds everything the build
+  `as_endpoint`, `host()`, the pin and `shared_key_account_name`, so the key holds everything the build
   reads.
 
 ## 5. Evidence
@@ -273,7 +281,10 @@ committed (scripts `unit13/tls-probe.sh`, `unit13/probe-test.rs`).
 | `test_two_ports_on_one_host_get_two_operators` | two ports, two operators (`Arc::ptr_eq` both ways, 2 cache entries); each listener gets only its own requests; the decoy gets none |
 | `test_leading_zero_port_reaches_the_port_with_its_own_sas_token` | wire: `:0<port>` reaches `<port>` with the `:0<port>` key, `:<port>` with its own key; two cache entries |
 | `test_global_sas_token_never_goes_to_a_location_with_a_port` | `:8443`, `:443` and `:` fail `DataInvalid` with the port advice and no token text; the portless location still gets the global token |
-| `test_account_key_without_account_name_fails_closed_for_a_location_with_a_port` | `:8443` and `:443` fail with the decision-11 message; `:` and portless still sign with the shared key; a location with its own SAS token is not refused |
+| `test_location_port_keeps_the_shared_key_account_of_its_portless_twin` (round 2) | wire: with `adls.account-key` and no `adls.account-name`, the `:<port>` location reaches the port listener, and its portless and `:` twins reach the decoy; all three heads carry `Authorization: SharedKey myaccount:`; the local token listener gets nothing |
+| `test_location_port_on_an_unknown_suffix_infers_no_account_as_its_portless_twin` (round 2) | `myaccount.dfs.example.invalid:8443` and its portless twin both sign with the local bearer token, never the shared key; the token listener gets one token request per operator |
+| `test_location_port_leaves_a_configured_endpoint_to_its_own_account_inference` (round 2) | with an endpoint in `AzdlsConfig` (`https://storage-proxy.core.windows.net`, from which OpenDAL infers nothing) a `:8443` location signs with the local bearer token, not the shared key |
+| `test_location_port_never_replaces_a_configured_account_name` (round 2) | seam: `config_for_location` keeps a configured `adls.account-name` for a `:8443` location |
 
 **How red on old was run.** The tree is `git archive 529b6c1bd` in scratch (`unit13/oldtree`), plus the
 new test file and its three-line `#[cfg(test)] mod location_port_tests;` declaration in `properties.rs`.
@@ -282,8 +293,10 @@ by those three lines. The new tests use no API that `529b6c1bd` lacks. It was bu
 directory (`unit13/tgt-old`), and the run printed
 `Compiling iceberg-storage-opendal v0.9.1 (…/unit13/oldtree/crates/storage/opendal)`.
 
-Baseline on the same tree before the test file was added: **177 passed**. With it: population **186**,
-result **9 red out of 186**, every new test. Failure text, shortened only where marked:
+This is the round-1 run, with the round-1 test file. Its ninth test was
+`test_account_key_without_account_name_fails_closed_for_a_location_with_a_port`, which round 2 removes
+(§11). Baseline on the same tree before the test file was added: **177 passed**. With it: population
+**186**, result **9 red out of 186**, every new test. Failure text, shortened only where marked:
 
 ```
 test_location_port_reaches_the_endpoint_and_the_sas_host_for_every_scheme
@@ -321,53 +334,60 @@ rejects them (§6).
 
 ### 5.4 Green on the fix
 
-`cargo test -p iceberg-storage-opendal --all-features --lib`: **186 passed** (177 + 9).
+`cargo test -p iceberg-storage-opendal --all-features --lib`: **189 passed** after round 2 (177 + 12).
+Round 1 gave 186 (177 + 9).
 
 ## 6. Mutants
 
-The scratch harness (`unit13/scripts/mutate.py`) applies one mutant at a time:
+The scratch harness applies one mutant at a time (`unit13/scripts/mutate.py` in round 1,
+`unit13/r2/mutate_r2.py` in round 2):
 
 - Each mutant is an exact text anchor. The harness hard-fails when the anchor does not occur exactly
   once.
 - It runs the suite, then writes the original text back (a plain write, so a new mtime), and checks the
   file's md5 against the pre-run value. It hard-fails when a run prints no `Compiling
   iceberg-storage-opendal` line.
-- After the last mutant it runs the suite once more.
+- After the last mutant it runs the suite once more. Round 2 also prints each run's wall time.
 
-Every mutant run printed `Compiling iceberg-storage-opendal v0.9.1 (…/iceberg-rust-ws/crates/storage/opendal)`.
-The final restore run printed the same line and gave **186 passed**. `azdls.rs`, `properties.rs`,
-`lib.rs` and the test file matched their pre-run md5 after all runs.
+The table is round 2, on the round-2 code. Every run printed
+`Compiling iceberg-storage-opendal v0.9.1 (…/iceberg-rust-ws/crates/storage/opendal)` and took 10 s of
+wall time, compile included. The final restore run printed the same line, took 10 s and gave **189
+passed**. `azdls.rs`, `properties.rs`, `lib.rs` and the test file matched their pre-run md5 after all
+runs. All cargo calls had `CARGO_NET_OFFLINE=true`.
 
-Population: the full `cargo test -p iceberg-storage-opendal --all-features --lib` suite, **186**. Short
+Population: the full `cargo test -p iceberg-storage-opendal --all-features --lib` suite, **189**. Short
 names drop the module prefix and the `test_` prefix.
 
 | Mutant | Result | Red tests |
 |---|---|---|
-| M1 the port dropped from the endpoint (`as_endpoint` filters `endpoint_port()` to `None`) | 6 red out of 186 | `leading_zero_port_reaches_the_port…`, `location_port_reaches_the_endpoint_and_the_sas_host…`, `location_port_routes_the_request…`, `location_port_text_is_kept_as_written`, `portless_sas_token_is_not_sent…`, `two_ports_on_one_host…` |
-| M2 the port dropped from the SAS host (`host()` filters `port` to `None`) | 7 red out of 186 | `account_key_without_account_name…`, `global_sas_token_never_goes…`, `leading_zero_port…`, `location_port_reaches_the_endpoint…`, `location_port_routes_the_request…`, `location_port_text_is_kept_as_written`, `portless_sas_token_is_not_sent…` |
-| M3 the port dropped from the cache key (key `AzureStoragePath { port: None, ..path }`, build unchanged) | 6 red out of 186 | `account_key_without_account_name…`, `leading_zero_port…`, `location_port_routes_the_request…`, `location_port_text_is_kept_as_written`, `portless_sas_token_is_not_sent…`, `two_ports_on_one_host…` |
-| M4 the default port normalised away (`"443"` becomes no port) | 3 red out of 186 | `account_key_without_account_name…`, `global_sas_token_never_goes…`, `location_port_text_is_kept_as_written` |
-| M4b leading zeros normalised away (the text re-rendered as an integer) | 2 red out of 186 | `leading_zero_port…`, `location_port_text_is_kept_as_written` |
-| M4c the empty port normalised away (`""` becomes no port) | 2 red out of 186 | `global_sas_token_never_goes…`, `location_port_text_is_kept_as_written` |
-| M5 the wrong scheme for the endpoint (with a port, `as_endpoint` uses `as_http_scheme()`) | 1 red out of 186 | `location_port_reaches_the_endpoint_and_the_sas_host…` (its `abfs` row) |
-| M6 the global-token pin ignores the port | 1 red out of 186 | `global_sas_token_never_goes…` |
-| M7 the account-key check removed | 1 red out of 186 | `account_key_without_account_name…` |
-| M8 the port digit check removed | 1 red out of 186 | `location_port_that_java_and_the_url_crate_read_differently…` |
-| M9 the account-key check ignores a chosen SAS token | 1 red out of 186 | `account_key_without_account_name…` |
-| M10 the endpoint keeps an empty port as `:` | 2 red out of 186 | `account_key_without_account_name…`, `location_port_text_is_kept_as_written` |
-| M11 the account-key check treats an empty port as a port | 1 red out of 186 | `account_key_without_account_name…` |
-| M12 the port advice branch removed | 1 red out of 186 | `global_sas_token_never_goes…` |
-| R1 refactor check: `split_raw_authority` ends the authority at 0 | 2 red out of 186 | `test_azdls_filesystem_root_resolves_to_empty_path`, `test_azdls_relative_path_filesystem_root_with_trailing_slash` (both older) |
+| M1 the port dropped from the endpoint (`as_endpoint` filters `endpoint_port()` to `None`) | 8 red out of 189 | `leading_zero_port_reaches_the_port…`, `location_port_keeps_the_shared_key_account…`, `location_port_on_an_unknown_suffix…`, `location_port_reaches_the_endpoint_and_the_sas_host…`, `location_port_routes_the_request…`, `location_port_text_is_kept_as_written`, `portless_sas_token_is_not_sent…`, `two_ports_on_one_host…` |
+| M2 the port dropped from the SAS host (`host()` filters `port` to `None`) | 6 red out of 189 | `global_sas_token_never_goes…`, `leading_zero_port…`, `location_port_reaches_the_endpoint…`, `location_port_routes_the_request…`, `location_port_text_is_kept_as_written`, `portless_sas_token_is_not_sent…` |
+| M3 the port dropped from the cache key (key `AzureStoragePath { port: None, ..path }`, build unchanged) | 7 red out of 189 | `leading_zero_port…`, `location_port_keeps_the_shared_key_account…`, `location_port_on_an_unknown_suffix…`, `location_port_routes_the_request…`, `location_port_text_is_kept_as_written`, `portless_sas_token_is_not_sent…`, `two_ports_on_one_host…` |
+| M4 the default port normalised away (`"443"` becomes no port) | 2 red out of 189 | `global_sas_token_never_goes…`, `location_port_text_is_kept_as_written` |
+| M4b leading zeros normalised away (the text re-rendered as an integer) | 2 red out of 189 | `leading_zero_port…`, `location_port_text_is_kept_as_written` |
+| M4c the empty port normalised away (`""` becomes no port) | 2 red out of 189 | `global_sas_token_never_goes…`, `location_port_text_is_kept_as_written` |
+| M5 the wrong scheme for the endpoint (with a port, `as_endpoint` uses `as_http_scheme()`) | 1 red out of 189 | `location_port_reaches_the_endpoint_and_the_sas_host…` (its `abfs` row) |
+| M6 the global-token pin ignores the port | 1 red out of 189 | `global_sas_token_never_goes…` |
+| M8 the port digit check removed | 1 red out of 189 | `location_port_that_java_and_the_url_crate_read_differently…` |
+| M10 the endpoint keeps an empty port as `:` | 2 red out of 189 | `location_port_keeps_the_shared_key_account…`, `location_port_text_is_kept_as_written` |
+| M12 the port advice branch removed | 1 red out of 189 | `global_sas_token_never_goes…` |
+| R1 refactor check: `split_raw_authority` ends the authority at 0 | 2 red out of 189 | `test_azdls_filesystem_root_resolves_to_empty_path`, `test_azdls_relative_path_filesystem_root_with_trailing_slash` (both older) |
+| N1 the port-lost account inference removed (`if false`) | 1 red out of 189 | `location_port_keeps_the_shared_key_account…` |
+| N2 the inference applied to unknown suffixes (suffix check removed) | 1 red out of 189 | `location_port_on_an_unknown_suffix…` |
+| N3 the inference overrides a configured `adls.account-name` (account check removed) | 1 red out of 189 | `location_port_never_replaces_a_configured_account_name` (seam; equivalent on production paths, §9) |
+| N4 the inference applied with a configured endpoint (endpoint check removed) | 1 red out of 189 | `location_port_leaves_a_configured_endpoint…` |
 
 M1, M2 and M3 are the defect itself, split by where the port is lost. Each is caught on the wire, not
 only in the recorder.
 
-**M10 side effect.** Its run took 55 s, where every other run took 7 s. Under M10 the endpoint for `:`
-is `https://myaccount.dfs.core.windows.net:`, so OpenDAL infers no account, and the account-key test's
-`:` request never reached the recorder. That is consistent with reqsign trying IMDS and timing out
-(decision 11), so it is indirect evidence for that decision. It also means the run tried to reach the
-link-local IMDS address `169.254.169.254`. The fixed code makes no such attempt: every location in
-these tests has a SAS token, `adls.account-name`, or a portless endpoint, and the green runs take 7 s.
+**Round 1.** The same harness ran on the round-1 code (`699646ff1`) with population **186**. M1-M6, M8, M10, M12 and R1
+were red there too; their round-1 red sets also held the round-1 rejection test. Round 1's three
+mutants of the rejection (M7 removed it, M9 ignored a chosen SAS token, M11 treated an empty port as a
+port) each gave 1 red out of 186. Round 2 deletes that code, so they no longer apply.
+
+**Round-1 M10 side effect.** Its run took 55 s, where every other run took 7 s of test time. §11.2 has
+the cause and the fix. In round 2 the same mutant takes 10 s of wall time: the shared key is lost for
+the `:` twin, the chain stops at the local bearer token, and the shared-key test goes red.
 
 **Unkillable rows.** The `DataInvalid` rows for `:abc`, `:65536`, `:99999`, `:-1`, `:+443` and
 `[::1]:8443` fail inside the `url` crate or in `parse_azure_storage_endpoint` before any code of this
@@ -376,12 +396,14 @@ parses ports leniently, and are not counted as coverage of this unit's code.
 
 ## 7. Gates
 
-One `&&` chain (`unit13/scripts/gates.sh`), each step unpiped, run on the staged tree:
+One `&&` chain, each step unpiped, run on the staged tree (`unit13/scripts/gates.sh` in round 1,
+`unit13/r2/gates.sh` in round 2). The table is round 2; round 1 also passed every gate, with 186 and 111
+tests.
 
 | Gate | Exit |
 |---|---|
-| `cargo test -p iceberg-storage-opendal --all-features --lib` | 0 (186 passed) |
-| `cargo test -p iceberg-storage-opendal --no-default-features --features opendal-azdls --lib` | 0 (111 passed; 1 warning, in an untouched file: `utils.rs` `is_truthy` unused) |
+| `cargo test -p iceberg-storage-opendal --all-features --lib` | 0 (189 passed) |
+| `cargo test -p iceberg-storage-opendal --no-default-features --features opendal-azdls --lib` | 0 (114 passed; 1 warning, in an untouched file: `utils.rs` `is_truthy` unused) |
 | `make check` (fmt, clippy `--all-targets --all-features --workspace -D warnings`, taplo, machete, agent-artifact, matrix-anchor, comment-block, file-size, lock-align script tests) | 0 |
 | `make check-matrix-anchors` | 0 (88 rows anchored) |
 | `typos` | 0 |
@@ -394,7 +416,8 @@ One `&&` chain (`unit13/scripts/gates.sh`), each step unpiped, run on the staged
 with `--disable-fetch` on the local advisory database, because the unit allows no network but Maven
 Central. All cargo commands ran with `CARGO_NET_OFFLINE=true`, `taskset -c 16-31`, `-j8` (or
 `CARGO_BUILD_JOBS=8`), `CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never`, and a scratch `CARGO_TARGET_DIR`
-(`unit13/tgt-ws` for the worktree, `unit13/tgt-old` for the old tree). After this section was written,
+(`unit13/tgt-ws` and `unit13/r2/tgt-ws` for the worktree, `unit13/tgt-old` and `unit13/r2/tgt-old` for
+the old trees). After this section was written,
 `typos`, `make check-matrix-anchors`, `make check-agent-artifacts`, `make check-comment-blocks` and
 `git diff --check 529b6c1bd` ran again, in the commit's own `&&` chain.
 
@@ -415,8 +438,9 @@ No public API changes. `AzureStoragePath` is `pub(crate)`.
   `DataInvalid` (`adls.sas-token is not used for <host>:<port>. … It never goes to a location with a
   port. If this token is for <host>:<port>, set adls.sas-token.<host>:<port> instead.`). Before, the
   token went to port 443 of that account. With an endpoint in `AzdlsConfig` nothing changes.
-- **`adls.account-key` without `adls.account-name`.** A location with a non-empty port and no SAS
-  token now fails `DataInvalid` (decision 11).
+- **`adls.account-key` without `adls.account-name`.** No change in kind: a location with a port signs
+  with the shared key for the location's account exactly when its portless twin does (a known suffix,
+  no configured endpoint). Round 1 (`699646ff1`) rejected this case; round 2 removes the rejection.
 - **Cache.** Locations that differ only by port, or only by how the port is written, get separate
   operators.
 - **A tab, LF or CR inside the port** now fails `DataInvalid`. Before, `url` removed it and the port
@@ -439,14 +463,81 @@ No public API changes. `AzureStoragePath` is `pub(crate)`.
 - **Configured endpoint with a port.** `match_path_with_config` requires a configured endpoint to end
   with the location's suffix, so `https://<host>:8443` as a configured endpoint fails. Older than this
   unit, and not reachable from properties.
-- **Not run: the account inference.** Decision 11 rests on reading OpenDAL and reqsign source. A run
-  would reach IMDS (`169.254.169.254`), which the unit's no-network rule forbids.
+- **`shared_key_account_name` and a configured `adls.account-name`.** Mutant N3 (§6) is equivalent on
+  every production path: `match_path_with_config` rejects a location whose account differs from the
+  configured one, so the inferred and the configured name are always equal. Only the seam test
+  `test_location_port_never_replaces_a_configured_account_name` kills it.
+- **The suffix list copies OpenDAL's.** If OpenDAL adds a suffix, a portless location on it infers an
+  account and its ported twin does not, until `ACCOUNT_INFERENCE_ENDPOINT_SUFFIXES` follows.
 
 ## 10. Open for the Critic
 
-- Decision 11 adds a rejection the brief did not ask for. The alternative is to let the credential
-  fall through, as Java would with no shared-key name.
+- Decision 11 (round 2) sets the account only for a non-empty port. For an empty port the portless
+  endpoint lets OpenDAL infer the same account, so the narrower condition changes no output; it keeps
+  the fork out of the portless path.
 - Decision 10 refuses the global token for `:443`, which is the same origin as the portless host. It
   follows Java's exact-string key, not the destination.
 - The wire tests strip TLS in the forwarder; TLS on a non-443 port is shown only by the scratch probe
   (§5.2).
+
+## 11. Round 2: the coordinator's ruling on decision 11
+
+### 11.1 The change
+
+The coordinator replaced round 1's decision 11, a `DataInvalid` rejection, with the ruling now in §3,
+decision 11: a location with a port behaves like its portless twin for shared-key account inference.
+
+- `properties.rs`: `ensure_account_key_has_account_name` and its call are gone.
+  `ACCOUNT_INFERENCE_ENDPOINT_SUFFIXES` (beside `PUBLIC_CLOUD_ENDPOINT_SUFFIX`) and
+  `shared_key_account_name` are new. `config_for_location` sets `account_name` from it. The global-SAS
+  pin (decision 10) is unchanged.
+- `location_port_tests.rs`: the round-1 rejection test is gone; the four round-2 tests of §5.3 are new.
+- `azdls.rs` is unchanged in round 2.
+
+### 11.2 The M10 incident, and how the tests avoid it
+
+In round 1, mutant M10 made the `:` endpoint `https://myaccount.dfs.core.windows.net:`. OpenDAL then
+inferred no account, and the run took 55 s where the others took 7 s (§6, round 1). That fits reqsign
+trying IMDS at the link-local address `169.254.169.254` and timing out. It was the unit's only network
+attempt outside Maven Central. Nothing answered.
+
+reqsign fetches IMDS and client-secret tokens with its own `reqwest::Client::new()`, not with OpenDAL's
+HTTP client, so the recorder cannot catch them. reqsign tries, in order: the SAS token and the shared key,
+then the client secret, then workload identity, then IMDS (`loader.rs` 45-62). So every round-2 test in
+which a mutant can drop the shared key also sets `adls.tenant-id`, `adls.client-id`,
+`adls.client-secret` and `adls.authority-host = http://127.0.0.1:<port>` of a local `WireListener`:
+
+- that listener answers the token request with `{"expires_in":3600,"access_token":"local-bearer-token"}`,
+  so the chain stops at a local bearer token, and the storage request carries
+  `Authorization: Bearer local-bearer-token`. A test asserts that header, or asserts that it is absent;
+- if the listener answered an error, `get_client_secret_token` returns `Err`
+  (`client_secret_credential.rs` 47-52) and the chain stops there too.
+
+So no test can reach workload identity or IMDS. The token request goes to `127.0.0.1` only. reqsign's
+client reads proxy variables; this shell sets none. On `699646ff1` the two red tests fail in
+`create_operator`, at the round-1 rejection, before any request. The harness prints each mutant run's
+wall time (§6): 10 s for every one of the 17 runs, compile included.
+
+### 11.3 Red on `699646ff1`
+
+The tree is `git archive 699646ff1` (`unit13/r2/oldtree`) with the round-2 test file in place of the
+round-1 one. A script compared every file of `crates/storage/opendal` with `699646ff1`: only that test
+file differs. It was built in its own target directory (`unit13/r2/tgt-old`), and the run printed
+`Compiling iceberg-storage-opendal v0.9.1 (…/unit13/r2/oldtree/crates/storage/opendal)`.
+
+Population **189**, result **2 red out of 189**, in 7.03 s:
+
+```
+test_location_port_keeps_the_shared_key_account_of_its_portless_twin
+  resolve "abfss://myfs@myaccount.dfs.core.windows.net:43003/a.parquet": DataInvalid => Storage::Azdls:
+  adls.account-key needs adls.account-name for myaccount.dfs.core.windows.net:43003, because the location has a port.
+test_location_port_on_an_unknown_suffix_infers_no_account_as_its_portless_twin
+  resolve "abfss://myfs@myaccount.dfs.example.invalid:8443/a.parquet": DataInvalid => Storage::Azdls:
+  adls.account-key needs adls.account-name for myaccount.dfs.example.invalid:8443, because the location has a port.
+```
+
+The configured-endpoint test and the configured-account-name seam test are green on `699646ff1` by
+design: round 1 exempted both cases from its rejection and passed the config through. Their evidence is
+mutants N4 and N3 (§6).
+
+Green on the fix: **189 passed** (186 − 1 + 4).
