@@ -332,8 +332,12 @@ and anyhow writes `: `.
 | Count | one per retry (3 for a refused connection) | the same |
 
 A `log` filter or subscriber that matched `opendal::layers::retry` no longer sees these lines. A
-`tracing` subscriber sees them under the new target. An application that only installs a `log` logger,
-with no `tracing` bridge, no longer sees retry warnings.
+`tracing` subscriber sees them under the new target. Whether an application that installs only a `log`
+logger still sees them depends on `tracing`'s `log` feature in that application's build. It is off for
+`iceberg-storage-opendal` alone; in this workspace `sqlx-core` and `sqlx-sqlite` turn it on. With the
+feature on and no `tracing` subscriber set, `tracing` forwards the event to `log`, so a log-only
+application still sees the warning, redacted, under target `iceberg_storage_opendal::utils::redact`.
+With the feature off, it does not see it.
 
 ## 5. Evidence
 
@@ -616,3 +620,36 @@ The independent Critic converged on `6540d0961` with no S1 or S2. Round 2 is a n
 | S4-2 Java statements | §2.2 and §3.4 now say Java drops user info and the fragment only when the query is non-empty |
 | S4-3 "all other text unchanged" | corrected: over-redaction note in §4, and in R131 |
 | S4-4 unreachable leak shapes | listed with reasons in §8 |
+
+## 10. Critic round 2 follow-ups (orchestrator)
+
+The Critic converged in round 2 with two S3 and two S4 notes. All four are about what this ledger
+records; the orchestrator applied them here and in R131, with no code change.
+
+- **N1 (S3), reachable residue: an S3 endpoint password with a raw `/`, `?` or `#`.** `http::Uri` ends
+  the authority at the first `/`, `?` or `#`, so `push_redacted_location` sees no `@` in the authority.
+  On the production S3 path, with a refused connection, the Critic's probe printed:
+  - `s3.endpoint=http://user:Mz1/Mz1b@127.0.0.1:<port>` gives `url: http://user:Mz1/Mz1b@127.0.0.1:…`
+    and OpenDAL's `request url is invalid` (`client.rs`, about lines 164-168): the whole password
+    shows;
+  - `user:Mq1?Mq1b` gives `url: http://user:Mq1/?REDACTED`: `Mq1` shows;
+  - `user:Mh1#Mh1b` gives `url: http://user:Mh1/`: `Mh1` shows.
+
+  It needs a misconfigured endpoint, and such a request can never succeed. Every other user-info shape
+  the Critic tried is redacted (raw `@` or `:` in the password, `%40`, `%2F`, an empty user, an encoded
+  user). A fix would validate or encode the user info of `s3.endpoint` when the config is parsed, which
+  is a behaviour change. Recorded, not fixed.
+- **N2 (S3), dependency DEBUG logs the fork cannot intercept.**
+  - reqsign 0.16.5 `aws/credential.rs:148` logs
+    `debug!("load credential via assume_role_with_web_identity failed: {err:?}")` through `log`. When
+    the STS send fails, that error holds the STS URL with `WebIdentityToken=<JWT>`. It is reachable when
+    config loading is on and the web-identity environment variables are set (EKS IRSA).
+  - OpenDAL 0.55 `services/s3/backend.rs` logs `backend build started: {:?}` and `backend use endpoint`
+    at DEBUG, and `S3Config`'s `Debug` includes `endpoint`. So an endpoint password, including N1's
+    shapes, appears at DEBUG when the operator is built. The Critic captured 2 such lines per S3 case.
+
+  Both are at DEBUG, through `log`, inside dependencies. Recorded, not fixed.
+- **N3 (S4):** §4.1 now says the `log`-only case depends on `tracing`'s `log` feature.
+- **N4 (S4), future hazard:** `utils/test_support.rs` calls `set_global_default(...).expect(...)`. If
+  another test in this lib binary later installs a global subscriber, the second install panics.
+  Nothing does today.
