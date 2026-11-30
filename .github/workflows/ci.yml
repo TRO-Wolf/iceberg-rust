@@ -99,6 +99,8 @@ jobs:
 
   build:
     runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
     strategy:
       max-parallel: 15
       matrix:
