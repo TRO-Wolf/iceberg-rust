@@ -126,8 +126,13 @@ impl AzureStoragePath {
             AzureStorageScheme::Abfs | AzureStorageScheme::Abfss => "dfs",
             AzureStorageScheme::Wasb | AzureStorageScheme::Wasbs => "blob",
         };
+        let port = self
+            .port
+            .as_deref()
+            .map(|port| format!(":{port}"))
+            .unwrap_or_default();
         format!(
-            "{}.{storage_service}.{}",
+            "{}.{storage_service}.{}{port}",
             self.account_name, self.endpoint_suffix
         )
     }
@@ -143,10 +148,35 @@ pub(super) fn config_for_location(
         Some(token) if config.endpoint.is_none() => Some(token.to_string()),
         _ => global_sas_token(config, path, &host)?,
     };
+    ensure_account_key_has_account_name(config, path, &host, sas_token.is_some())?;
     Ok(AzdlsConfig {
         sas_token,
         ..config.clone()
     })
+}
+
+fn ensure_account_key_has_account_name(
+    config: &AzdlsConfig,
+    path: &AzureStoragePath,
+    host: &str,
+    has_sas_token: bool,
+) -> Result<()> {
+    let is_account_inferred_from_endpoint =
+        config.endpoint.is_some() || path.endpoint_port().is_none();
+    if has_sas_token
+        || is_account_inferred_from_endpoint
+        || config.account_name.is_some()
+        || config.account_key.is_none()
+    {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::DataInvalid,
+        format!(
+            "Storage::Azdls: {ADLS_ACCOUNT_KEY} needs {ADLS_ACCOUNT_NAME} for {host}, \
+             because the location has a port."
+        ),
+    ))
 }
 
 fn global_sas_token(
@@ -162,8 +192,8 @@ fn global_sas_token(
         return Ok(None);
     };
     let is_account_pinned = config.account_name.as_deref() == Some(path.account_name.as_str());
-    let is_endpoint_pinned =
-        config.endpoint.is_some() || path.endpoint_suffix == PUBLIC_CLOUD_ENDPOINT_SUFFIX;
+    let is_endpoint_pinned = config.endpoint.is_some()
+        || (path.endpoint_suffix == PUBLIC_CLOUD_ENDPOINT_SUFFIX && path.port.is_none());
     if is_account_pinned && is_endpoint_pinned {
         return Ok(Some(token.to_string()));
     }
@@ -187,6 +217,13 @@ fn unpinned_global_sas_token_advice(
              {ADLS_SAS_TOKEN_HOST_PREFIX}<host> keys do not apply."
         );
     }
+    if path.port.is_some() {
+        return format!(
+            "It goes only to the {ADLS_ACCOUNT_NAME} account on {PUBLIC_CLOUD_ENDPOINT_SUFFIX}. \
+             It never goes to a location with a port. If this token is for {host}, set \
+             {ADLS_SAS_TOKEN_HOST_PREFIX}{host} instead."
+        );
+    }
     if path.endpoint_suffix != PUBLIC_CLOUD_ENDPOINT_SUFFIX {
         return format!(
             "It goes only to the {ADLS_ACCOUNT_NAME} account on {PUBLIC_CLOUD_ENDPOINT_SUFFIX}. \
@@ -203,6 +240,9 @@ fn unpinned_global_sas_token_advice(
 
 #[cfg(test)]
 mod error_text_tests;
+
+#[cfg(test)]
+mod location_port_tests;
 
 #[cfg(test)]
 mod tests {

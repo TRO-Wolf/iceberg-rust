@@ -27,6 +27,8 @@ use url::Url;
 use crate::OperatorCache;
 use crate::utils::{HttpBackend, from_opendal_error, redacted_location, reject_dot_segments};
 
+#[cfg(test)]
+mod endpoint_tests;
 mod properties;
 #[cfg(test)]
 mod wire_path_tests;
@@ -234,6 +236,8 @@ pub(crate) struct AzureStoragePath {
     /// The endpoint suffix, e.g., `core.windows.net` for the public cloud
     /// endpoint.
     endpoint_suffix: String,
+
+    port: Option<String>,
 }
 
 impl AzureStoragePath {
@@ -241,7 +245,18 @@ impl AzureStoragePath {
     ///
     /// This is possible because the path is fully qualified.
     fn as_endpoint(&self) -> String {
-        format!("https://{}.dfs.{}", self.account_name, self.endpoint_suffix)
+        let port = self
+            .endpoint_port()
+            .map(|port| format!(":{port}"))
+            .unwrap_or_default();
+        format!(
+            "https://{}.dfs.{}{port}",
+            self.account_name, self.endpoint_suffix
+        )
+    }
+
+    fn endpoint_port(&self) -> Option<&str> {
+        self.port.as_deref().filter(|port| !port.is_empty())
     }
 }
 
@@ -260,19 +275,25 @@ impl FromStr for AzureStoragePath {
 
         let (account_name, storage_service, endpoint_suffix) = parse_azure_storage_endpoint(&url)?;
         let scheme = validate_storage_and_scheme(storage_service, url.scheme())?;
+        let (raw_authority, _) = split_raw_authority(path, &scheme)?;
+        let port = raw_location_port(raw_authority, path)?;
 
         Ok(AzureStoragePath {
             scheme,
             filesystem: filesystem.to_string(),
             account_name: account_name.to_string(),
             endpoint_suffix: endpoint_suffix.to_string(),
+            port,
         })
     }
 }
 
 const JAVA_REGEX_LINE_TERMINATORS: [char; 5] = ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
 
-fn raw_path_after_authority<'a>(location: &'a str, scheme: &AzureStorageScheme) -> Result<&'a str> {
+fn split_raw_authority<'a>(
+    location: &'a str,
+    scheme: &AzureStorageScheme,
+) -> Result<(&'a str, &'a str)> {
     let scheme_prefix = format!("{scheme}://");
     let authority_and_path = location
         .strip_prefix(scheme_prefix.as_str())
@@ -285,9 +306,29 @@ fn raw_path_after_authority<'a>(location: &'a str, scheme: &AzureStorageScheme) 
                 ),
             )
         })?;
-    let path = authority_and_path
+    let authority_end = authority_and_path
         .find(['/', '?', '#'])
-        .map_or("", |authority_end| &authority_and_path[authority_end..]);
+        .unwrap_or(authority_and_path.len());
+    Ok(authority_and_path.split_at(authority_end))
+}
+
+fn raw_location_port(raw_authority: &str, location: &str) -> Result<Option<String>> {
+    let host_and_port = raw_authority
+        .rsplit_once('@')
+        .map_or(raw_authority, |(_, host_and_port)| host_and_port);
+    let Some((_, port)) = host_and_port.rsplit_once(':') else {
+        return Ok(None);
+    };
+    ensure_data_valid!(
+        port.bytes().all(|byte| byte.is_ascii_digit()),
+        "AzureStoragePath: Port has a character that is not an ASCII digit: {}",
+        redacted_location(location)
+    );
+    Ok(Some(port.to_string()))
+}
+
+fn raw_path_after_authority<'a>(location: &'a str, scheme: &AzureStorageScheme) -> Result<&'a str> {
+    let (_, path) = split_raw_authority(location, scheme)?;
     ensure_data_valid!(
         !path.contains(JAVA_REGEX_LINE_TERMINATORS),
         "AzureStoragePath: Line terminator in path: {}",
@@ -348,14 +389,9 @@ fn validate_storage_and_scheme(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use iceberg::ErrorKind;
-    use opendal::Operator;
     use opendal::services::AzdlsConfig;
 
-    use super::{AzureSasTokens, AzureStoragePath, AzureStorageScheme, azdls_create_operator};
-    use crate::{OpenDalStorage, OperatorCache};
+    use super::{AzureStoragePath, AzureStorageScheme, azdls_create_operator};
 
     #[test]
     fn test_azdls_create_operator() {
@@ -679,6 +715,7 @@ mod tests {
                     filesystem: "somefs".to_string(),
                     account_name: "myaccount".to_string(),
                     endpoint_suffix: "core.windows.net".to_string(),
+                    port: None,
                 }),
             ),
             (
@@ -725,6 +762,7 @@ mod tests {
                 filesystem: "myfs".to_string(),
                 account_name: "myaccount".to_string(),
                 endpoint_suffix: "core.chinacloudapi.cn".to_string(),
+                port: None,
             };
 
             assert_eq!(
@@ -732,235 +770,6 @@ mod tests {
                 "https://myaccount.dfs.core.chinacloudapi.cn",
                 "{scheme}"
             );
-        }
-    }
-
-    fn path_endpoint_storage(
-        account_name: Option<&str>,
-    ) -> (OpenDalStorage, OperatorCache<AzureStoragePath>) {
-        let operator_cache = OperatorCache::default();
-        let storage = OpenDalStorage::Azdls {
-            configured_scheme: AzureStorageScheme::Abfss,
-            config: Arc::new(AzdlsConfig {
-                account_name: account_name.map(str::to_string),
-                ..Default::default()
-            }),
-            sas_tokens_by_host: AzureSasTokens::default(),
-            operator_cache: operator_cache.clone(),
-        };
-        (storage, operator_cache)
-    }
-
-    fn cached_operator_count(operator_cache: &OperatorCache<AzureStoragePath>) -> usize {
-        operator_cache
-            .inner
-            .lock()
-            .expect("operator cache lock is not poisoned")
-            .len()
-    }
-
-    fn operator_and_endpoint(storage: &OpenDalStorage, location: &str) -> (Operator, String) {
-        let (operator, _) = storage
-            .create_operator(&location)
-            .unwrap_or_else(|e| panic!("resolve {location:?}: {e}"));
-        let debug = format!("{operator:?}");
-        let endpoint = debug
-            .split_once("endpoint: \"")
-            .and_then(|(_, rest)| rest.split_once('"'))
-            .map(|(endpoint, _)| endpoint.to_string())
-            .unwrap_or_else(|| panic!("no endpoint in operator debug: {debug}"));
-        (operator, endpoint)
-    }
-
-    #[test]
-    fn test_azdls_operator_cache_separates_accounts_in_same_filesystem() {
-        let (storage, operator_cache) = path_endpoint_storage(None);
-
-        let (operator_a, endpoint_a) = operator_and_endpoint(
-            &storage,
-            "abfss://myfs@accounta.dfs.core.windows.net/a.parquet",
-        );
-        let (operator_b, endpoint_b) = operator_and_endpoint(
-            &storage,
-            "abfss://myfs@accountb.dfs.core.windows.net/b.parquet",
-        );
-
-        assert_eq!(endpoint_a, "https://accounta.dfs.core.windows.net");
-        assert_eq!(endpoint_b, "https://accountb.dfs.core.windows.net");
-        assert!(!Arc::ptr_eq(operator_a.inner(), operator_b.inner()));
-        assert_eq!(cached_operator_count(&operator_cache), 2);
-    }
-
-    #[test]
-    fn test_azdls_operator_cache_separates_endpoint_suffixes_for_one_account() {
-        let (storage, operator_cache) = path_endpoint_storage(Some("myaccount"));
-
-        let (operator_public, endpoint_public) = operator_and_endpoint(
-            &storage,
-            "abfss://myfs@myaccount.dfs.core.windows.net/a.parquet",
-        );
-        let (operator_china, endpoint_china) = operator_and_endpoint(
-            &storage,
-            "abfss://myfs@myaccount.dfs.core.chinacloudapi.cn/b.parquet",
-        );
-
-        assert_eq!(endpoint_public, "https://myaccount.dfs.core.windows.net");
-        assert_eq!(
-            endpoint_china,
-            "https://myaccount.dfs.core.chinacloudapi.cn"
-        );
-        assert!(!Arc::ptr_eq(
-            operator_public.inner(),
-            operator_china.inner()
-        ));
-        assert_eq!(cached_operator_count(&operator_cache), 2);
-    }
-
-    #[test]
-    fn test_azdls_operator_cache_separates_endpoint_suffixes_without_configured_account() {
-        let (storage, operator_cache) = path_endpoint_storage(None);
-
-        let (operator_public, endpoint_public) = operator_and_endpoint(
-            &storage,
-            "abfss://myfs@myaccount.dfs.core.windows.net/a.parquet",
-        );
-        let (operator_china, endpoint_china) = operator_and_endpoint(
-            &storage,
-            "abfss://myfs@myaccount.dfs.core.chinacloudapi.cn/b.parquet",
-        );
-
-        assert_eq!(endpoint_public, "https://myaccount.dfs.core.windows.net");
-        assert_eq!(
-            endpoint_china,
-            "https://myaccount.dfs.core.chinacloudapi.cn"
-        );
-        assert!(!Arc::ptr_eq(
-            operator_public.inner(),
-            operator_china.inner()
-        ));
-        assert_eq!(cached_operator_count(&operator_cache), 2);
-    }
-
-    #[test]
-    fn test_azdls_operator_cache_never_serves_a_location_with_another_scheme() {
-        let (storage, operator_cache) = path_endpoint_storage(None);
-        operator_and_endpoint(
-            &storage,
-            "abfss://myfs@myaccount.dfs.core.windows.net/a.parquet",
-        );
-
-        let error = storage
-            .create_operator(&"abfs://myfs@myaccount.dfs.core.windows.net/a.parquet")
-            .expect_err("abfs location on an abfss storage must not resolve");
-
-        assert_eq!(error.kind(), ErrorKind::DataInvalid);
-        assert!(error.message().contains("Scheme mismatch"), "{error}");
-        assert_eq!(cached_operator_count(&operator_cache), 1);
-    }
-
-    #[test]
-    fn test_azdls_operator_cache_reuses_operator_for_same_location_tuple() {
-        let (storage, operator_cache) = path_endpoint_storage(None);
-
-        let (operator_first, endpoint_first) = operator_and_endpoint(
-            &storage,
-            "abfss://myfs@myaccount.dfs.core.windows.net/dir/a.parquet",
-        );
-        let (operator_again, endpoint_again) = operator_and_endpoint(
-            &storage,
-            "abfss://myfs@myaccount.dfs.core.windows.net/other/b.parquet?x#y",
-        );
-        let (operator_root, _) =
-            operator_and_endpoint(&storage, "abfss://myfs@myaccount.dfs.core.windows.net");
-
-        assert_eq!(endpoint_first, "https://myaccount.dfs.core.windows.net");
-        assert_eq!(endpoint_again, endpoint_first);
-        assert!(Arc::ptr_eq(operator_first.inner(), operator_again.inner()));
-        assert!(Arc::ptr_eq(operator_first.inner(), operator_root.inner()));
-        assert_eq!(cached_operator_count(&operator_cache), 1);
-    }
-
-    fn storage_with_endpoint(scheme: AzureStorageScheme, endpoint: &str) -> OpenDalStorage {
-        OpenDalStorage::Azdls {
-            configured_scheme: scheme,
-            config: Arc::new(AzdlsConfig {
-                endpoint: Some(endpoint.to_string()),
-                ..Default::default()
-            }),
-            sas_tokens_by_host: AzureSasTokens::default(),
-            operator_cache: OperatorCache::default(),
-        }
-    }
-
-    #[test]
-    fn test_azdls_tls_scheme_refuses_a_configured_plain_http_endpoint() {
-        for (scheme, location) in [
-            (
-                AzureStorageScheme::Abfss,
-                "abfss://myfs@myaccount.dfs.core.windows.net/a",
-            ),
-            (
-                AzureStorageScheme::Wasbs,
-                "wasbs://myfs@myaccount.blob.core.windows.net/a",
-            ),
-        ] {
-            let storage = storage_with_endpoint(scheme, "http://storage-proxy.core.windows.net");
-
-            let error = storage
-                .create_operator(&location)
-                .expect_err("a TLS scheme must not use a plain http endpoint");
-
-            assert_eq!(error.kind(), ErrorKind::DataInvalid, "{location:?}");
-            assert!(
-                error
-                    .message()
-                    .contains("does not use the expected http scheme https"),
-                "{location:?}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_azdls_configured_endpoint_is_used_as_configured_for_every_scheme() {
-        let plain = "http://storage-proxy.core.windows.net";
-        let tls = "https://storage-proxy.core.windows.net";
-        for (scheme, location, endpoint) in [
-            (
-                AzureStorageScheme::Abfss,
-                "abfss://myfs@myaccount.dfs.core.windows.net/a",
-                tls,
-            ),
-            (
-                AzureStorageScheme::Wasbs,
-                "wasbs://myfs@myaccount.blob.core.windows.net/a",
-                tls,
-            ),
-            (
-                AzureStorageScheme::Abfs,
-                "abfs://myfs@myaccount.dfs.core.windows.net/a",
-                plain,
-            ),
-            (
-                AzureStorageScheme::Abfs,
-                "abfs://myfs@myaccount.dfs.core.windows.net/a",
-                tls,
-            ),
-            (
-                AzureStorageScheme::Wasb,
-                "wasb://myfs@myaccount.blob.core.windows.net/a",
-                plain,
-            ),
-            (
-                AzureStorageScheme::Wasb,
-                "wasb://myfs@myaccount.blob.core.windows.net/a",
-                tls,
-            ),
-        ] {
-            let storage = storage_with_endpoint(scheme, endpoint);
-
-            let (_, operator_endpoint) = operator_and_endpoint(&storage, location);
-
-            assert_eq!(operator_endpoint, endpoint, "{location:?}");
         }
     }
 }
