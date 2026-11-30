@@ -755,4 +755,16 @@ mod tests {
             "gs://u:REDACTED@bucket/k"
         );
     }
+
+    #[test]
+    fn test_a_location_user_and_query_names_keep_their_terminators_encoded() {
+        assert_eq!(
+            redacted_location("s3://u\"s er:pw@bucket/k"),
+            "s3://u%22s%20er:REDACTED@bucket/k"
+        );
+        assert_eq!(
+            redacted_location("s3://bucket/k?na me=v&sv=a b<c>"),
+            "s3://bucket/k?na%20me=REDACTED&sv=a%20b%3Cc%3E"
+        );
+    }
 }

@@ -96,7 +96,7 @@ mod s3 {
     use crate::utils::wire_test_support::{
         BUCKET_TOKENS, RequestRecorder, STORAGE_METHODS, StorageMethod, WireListener,
         assert_every_method_rejects_before_any_request, check_generated_buckets,
-        check_generated_keys, check_listed_escape_is_rejected_before_it_reaches_the_wire,
+        check_generated_keys, check_listed_path_is_rejected_before_it_reaches_the_wire,
         is_dot_segment_rejection, object_store_listing, plain_http_client, replay_on_operator,
         route_cached_operators,
     };
@@ -171,13 +171,48 @@ mod s3 {
     async fn test_s3_delete_prefix_rejects_a_listed_key_before_it_deletes_in_another_bucket() {
         let listener = WireListener::start_with(object_store_listing);
         let storage = listing_s3_storage(&listener);
-        check_listed_escape_is_rejected_before_it_reaches_the_wire(
+        check_listed_path_is_rejected_before_it_reaches_the_wire(
             &storage,
             &listener,
             StorageMethod::DeletePrefix,
             "s3://bucket/warehouse",
-            "s3://bucket/warehouse/t/../../../other/victim.parquet",
+            "t",
+            "Location s3://bucket/warehouse/t/../../../other/victim.parquet has the dot segment \"..\" in its request path.",
             "DELETE /bucket/warehouse/u/clean.parquet HTTP/1.1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_s3_delete_prefix_rejects_a_listed_key_outside_its_prefix() {
+        let listener = WireListener::start_with(object_store_listing);
+        let storage = listing_s3_storage(&listener);
+        check_listed_path_is_rejected_before_it_reaches_the_wire(
+            &storage,
+            &listener,
+            StorageMethod::DeletePrefix,
+            "s3://bucket/warehouse",
+            "v",
+            "Location s3://bucket/other/secret.parquet from the listing of \
+             s3://bucket/warehouse/v/ is not under that prefix.",
+            "DELETE /bucket/warehouse/u/clean.parquet HTTP/1.1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_s3_list_rejects_a_listed_key_outside_its_prefix() {
+        let listener = WireListener::start_with(object_store_listing);
+        let storage = listing_s3_storage(&listener);
+        check_listed_path_is_rejected_before_it_reaches_the_wire(
+            &storage,
+            &listener,
+            StorageMethod::List,
+            "s3://bucket/warehouse",
+            "v",
+            "Location s3://bucket/other/secret.parquet from the listing of \
+             s3://bucket/warehouse/v/ is not under that prefix.",
+            "HEAD /bucket/warehouse/u/clean.parquet HTTP/1.1",
         )
         .await;
     }
@@ -186,12 +221,13 @@ mod s3 {
     async fn test_s3_list_rejects_a_listed_key_before_its_stat_reaches_another_bucket() {
         let listener = WireListener::start_with(object_store_listing);
         let storage = listing_s3_storage(&listener);
-        check_listed_escape_is_rejected_before_it_reaches_the_wire(
+        check_listed_path_is_rejected_before_it_reaches_the_wire(
             &storage,
             &listener,
             StorageMethod::List,
             "s3://bucket/warehouse",
-            "s3://bucket/warehouse/t/../../../other/victim.parquet",
+            "t",
+            "Location s3://bucket/warehouse/t/../../../other/victim.parquet has the dot segment \"..\" in its request path.",
             "HEAD /bucket/warehouse/u/clean.parquet HTTP/1.1",
         )
         .await;
@@ -313,8 +349,9 @@ mod gcs {
     use crate::utils::wire_test_support::{
         RequestRecorder, StorageMethod, WireListener,
         assert_every_method_rejects_before_any_request, call_storage_method,
-        check_generated_buckets, check_generated_keys, is_dot_segment_rejection, plain_http_client,
-        route_cached_operators,
+        check_generated_buckets, check_generated_keys,
+        check_listed_path_is_rejected_before_it_reaches_the_wire, gcs_listing,
+        is_dot_segment_rejection, plain_http_client, route_cached_operators,
     };
     use crate::{OpenDalStorage, OperatorCache};
 
@@ -367,6 +404,50 @@ mod gcs {
         assert_eq!(listener.request_lines(), [
             "POST /bucket/key.parquet?uploads HTTP/1.1"
         ]);
+    }
+
+    fn listing_gcs_storage(listener: &WireListener) -> OpenDalStorage {
+        let origin = format!("http://{}", listener.address());
+        let (storage, operator_cache) = gcs_storage(&[(GCS_SERVICE_PATH, origin.as_str())]);
+        storage
+            .create_operator(&"gs://bucket/warehouse/x.parquet")
+            .expect("the clean location resolves");
+        route_cached_operators(&operator_cache, &plain_http_client(&[], listener.address()));
+        storage
+    }
+
+    #[tokio::test]
+    async fn test_gcs_delete_prefix_rejects_a_listed_dot_segment_key_although_gcs_encodes_it() {
+        let listener = WireListener::start_with(gcs_listing);
+        let storage = listing_gcs_storage(&listener);
+        check_listed_path_is_rejected_before_it_reaches_the_wire(
+            &storage,
+            &listener,
+            StorageMethod::DeletePrefix,
+            "gs://bucket/warehouse",
+            "t",
+            "Location gs://bucket/warehouse/t/../../../other/victim.parquet has the dot segment \
+             \"..\" in its request path.",
+            "DELETE /storage/v1/b/bucket/o/warehouse%2Fu%2Fclean.parquet HTTP/1.1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_gcs_list_rejects_a_listed_dot_segment_key_although_gcs_encodes_it() {
+        let listener = WireListener::start_with(gcs_listing);
+        let storage = listing_gcs_storage(&listener);
+        check_listed_path_is_rejected_before_it_reaches_the_wire(
+            &storage,
+            &listener,
+            StorageMethod::List,
+            "gs://bucket/warehouse",
+            "t",
+            "Location gs://bucket/warehouse/t/../../../other/victim.parquet has the dot segment \
+             \"..\" in its request path.",
+            "GET /storage/v1/b/bucket/o/warehouse%2Fu%2Fclean.parquet HTTP/1.1",
+        )
+        .await;
     }
 
     #[test]
@@ -459,7 +540,7 @@ mod oss {
     use crate::utils::wire_test_support::{
         RequestRecorder, StorageMethod, WireListener,
         assert_every_method_rejects_before_any_request, check_generated_buckets,
-        check_generated_keys, check_listed_escape_is_rejected_before_it_reaches_the_wire,
+        check_generated_keys, check_listed_path_is_rejected_before_it_reaches_the_wire,
         is_dot_segment_rejection, object_store_listing, plain_http_client, route_cached_operators,
     };
     use crate::{OpenDalStorage, OperatorCache};
@@ -525,12 +606,13 @@ mod oss {
     async fn test_oss_delete_prefix_rejects_a_listed_key_before_it_deletes_outside_its_prefix() {
         let listener = WireListener::start_with(object_store_listing);
         let storage = listing_oss_storage(&listener);
-        check_listed_escape_is_rejected_before_it_reaches_the_wire(
+        check_listed_path_is_rejected_before_it_reaches_the_wire(
             &storage,
             &listener,
             StorageMethod::DeletePrefix,
             "oss://bucket/warehouse",
-            "oss://bucket/warehouse/t/../../../other/victim.parquet",
+            "t",
+            "Location oss://bucket/warehouse/t/../../../other/victim.parquet has the dot segment \"..\" in its request path.",
             "DELETE /warehouse/u/clean.parquet HTTP/1.1",
         )
         .await;
@@ -540,12 +622,13 @@ mod oss {
     async fn test_oss_list_rejects_a_listed_key_before_its_stat_leaves_its_prefix() {
         let listener = WireListener::start_with(object_store_listing);
         let storage = listing_oss_storage(&listener);
-        check_listed_escape_is_rejected_before_it_reaches_the_wire(
+        check_listed_path_is_rejected_before_it_reaches_the_wire(
             &storage,
             &listener,
             StorageMethod::List,
             "oss://bucket/warehouse",
-            "oss://bucket/warehouse/t/../../../other/victim.parquet",
+            "t",
+            "Location oss://bucket/warehouse/t/../../../other/victim.parquet has the dot segment \"..\" in its request path.",
             "HEAD /warehouse/u/clean.parquet HTTP/1.1",
         )
         .await;

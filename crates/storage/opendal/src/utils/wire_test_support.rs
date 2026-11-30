@@ -606,11 +606,6 @@ impl WireListener {
             .clone()
     }
 
-    #[cfg(any(
-        feature = "opendal-azdls",
-        feature = "opendal-s3",
-        feature = "opendal-oss"
-    ))]
     pub(crate) fn take_request_lines(&self) -> Vec<String> {
         std::mem::take(
             &mut *self
@@ -632,36 +627,47 @@ impl Drop for WireListener {
     }
 }
 
-#[cfg(any(
-    feature = "opendal-azdls",
-    feature = "opendal-s3",
-    feature = "opendal-oss"
-))]
 pub(crate) const ESCAPING_LISTED_KEY: &str = "warehouse/t/../../../other/victim.parquet";
 
-#[cfg(any(
-    feature = "opendal-azdls",
-    feature = "opendal-s3",
-    feature = "opendal-oss"
-))]
 pub(crate) const CLEAN_LISTED_KEY: &str = "warehouse/u/clean.parquet";
 
-#[cfg(any(
-    feature = "opendal-azdls",
-    feature = "opendal-s3",
-    feature = "opendal-oss"
-))]
-fn listed_key_for(request_line: &str, prefix_marker: &str) -> Option<&'static str> {
+#[cfg(any(feature = "opendal-s3", feature = "opendal-oss"))]
+pub(crate) const OUTSIDE_LISTED_KEY: &str = "other/secret.parquet";
+
+#[cfg(feature = "opendal-azdls")]
+pub(crate) const OUTSIDE_LISTED_DIRECTORY: &str = "warehouse/v/../../other";
+
+fn listed_directory(request_line: &str, prefix_marker: &str) -> Option<&'static str> {
     let lists = |directory: &str| {
-        request_line.contains(&format!("{prefix_marker}warehouse/{directory}"))
-            || request_line.contains(&format!("{prefix_marker}warehouse%2F{directory}"))
+        request_line.contains(&format!("{prefix_marker}{directory} "))
+            || request_line.contains(&format!("{prefix_marker}{directory}&"))
+            || request_line.contains(&format!("{prefix_marker}{directory}/"))
+            || request_line.contains(&format!("{prefix_marker}{directory}%2F"))
     };
-    if lists("t") {
-        Some(ESCAPING_LISTED_KEY)
-    } else if lists("u") {
-        Some(CLEAN_LISTED_KEY)
-    } else {
-        None
+    [
+        "warehouse/v/../../other",
+        "warehouse/t",
+        "warehouse/u",
+        "warehouse/v",
+        "warehouse%2Ft",
+        "warehouse%2Fu",
+        "warehouse%2Fv",
+    ]
+    .into_iter()
+    .find(|directory| lists(directory))
+    .map(|directory| match directory {
+        "warehouse%2Ft" => "warehouse/t",
+        "warehouse%2Fu" => "warehouse/u",
+        "warehouse%2Fv" => "warehouse/v",
+        other => other,
+    })
+}
+
+fn listed_key(directory: &str) -> Option<&'static str> {
+    match directory {
+        "warehouse/t" => Some(ESCAPING_LISTED_KEY),
+        "warehouse/u" => Some(CLEAN_LISTED_KEY),
+        _ => None,
     }
 }
 
@@ -670,7 +676,11 @@ pub(crate) fn object_store_listing(request_line: &str) -> Option<(&'static str, 
     if !request_line.starts_with("GET ") || !request_line.contains("list-type=2") {
         return None;
     }
-    let key = listed_key_for(request_line, "prefix=")?;
+    let directory = listed_directory(request_line, "prefix=")?;
+    let key = match directory {
+        "warehouse/v" => OUTSIDE_LISTED_KEY,
+        other => listed_key(other)?,
+    };
     Some((
         "application/xml",
         format!(
@@ -682,52 +692,75 @@ pub(crate) fn object_store_listing(request_line: &str) -> Option<(&'static str, 
     ))
 }
 
+#[cfg(feature = "opendal-gcs")]
+pub(crate) fn gcs_listing(request_line: &str) -> Option<(&'static str, String)> {
+    if !request_line.starts_with("GET /storage/v1/b/bucket/o?") {
+        return None;
+    }
+    let name = listed_key(listed_directory(request_line, "prefix=")?)?;
+    Some((
+        "application/json",
+        format!(
+            "{{\"items\":[{{\"name\":\"{name}\",\"size\":\"0\",\
+             \"updated\":\"2026-01-01T00:00:00Z\",\"generation\":\"1\"}}]}}"
+        ),
+    ))
+}
+
+#[cfg(feature = "opendal-azdls")]
+fn azdls_paths(entries: &[(&str, bool)]) -> String {
+    let paths: Vec<String> = entries
+        .iter()
+        .map(|(name, is_directory)| {
+            format!(
+                "{{\"contentLength\":\"0\",\"etag\":\"e\",\"isDirectory\":\"{is_directory}\",\
+                 \"lastModified\":\"Thu, 01 Jan 2026 00:00:00 GMT\",\"name\":\"{name}\"}}"
+            )
+        })
+        .collect();
+    format!("{{\"paths\":[{}]}}", paths.join(","))
+}
+
 #[cfg(feature = "opendal-azdls")]
 pub(crate) fn azdls_listing(request_line: &str) -> Option<(&'static str, String)> {
     if !request_line.starts_with("GET ") || !request_line.contains("resource=filesystem") {
         return None;
     }
-    let name = listed_key_for(request_line, "directory=")?;
-    Some((
-        "application/json",
-        format!(
-            "{{\"paths\":[{{\"contentLength\":\"0\",\"etag\":\"e\",\"isDirectory\":\"false\",\
-             \"lastModified\":\"Thu, 01 Jan 2026 00:00:00 GMT\",\"name\":\"{name}\"}}]}}"
-        ),
-    ))
+    let body = match listed_directory(request_line, "directory=")? {
+        OUTSIDE_LISTED_DIRECTORY => azdls_paths(&[
+            ("other/secret1.parquet", false),
+            ("other/secret2.parquet", false),
+        ]),
+        "warehouse/v" => azdls_paths(&[(OUTSIDE_LISTED_DIRECTORY, true)]),
+        other => azdls_paths(&[(listed_key(other)?, false)]),
+    };
+    Some(("application/json", body))
 }
 
-#[cfg(any(
-    feature = "opendal-azdls",
-    feature = "opendal-s3",
-    feature = "opendal-oss"
-))]
-pub(crate) async fn check_listed_escape_is_rejected_before_it_reaches_the_wire(
+pub(crate) async fn check_listed_path_is_rejected_before_it_reaches_the_wire(
     storage: &OpenDalStorage,
     listener: &WireListener,
     method: StorageMethod,
     prefix_root: &str,
-    escaping_listed_location: &str,
+    listed_directory: &str,
+    expected_message: &str,
     clean_request_line: &str,
 ) {
-    let escaping_prefix = format!("{prefix_root}/t/");
-    let result = call_storage_method(storage, method, &escaping_prefix).await;
+    let rejected_prefix = format!("{prefix_root}/{listed_directory}/");
+    let result = call_storage_method(storage, method, &rejected_prefix).await;
 
     let request_lines = listener.take_request_lines();
     assert!(
-        !request_lines.iter().any(|line| line.contains("victim")),
-        "{method:?} of {escaping_prefix} sent a listed key out of its prefix: {request_lines:?}"
+        !request_lines
+            .iter()
+            .any(|line| line.contains("victim") || line.contains("secret")),
+        "{method:?} of {rejected_prefix} sent a request for a listed path: {request_lines:?}"
     );
     let Err(error) = result else {
-        panic!("{method:?} of {escaping_prefix} accepted the listed key: {request_lines:?}");
+        panic!("{method:?} of {rejected_prefix} accepted the listing: {request_lines:?}");
     };
-    assert!(is_dot_segment_rejection(&error), "{error}");
-    assert!(
-        error.message().starts_with(&format!(
-            "Location {escaping_listed_location} has the dot segment \"..\" in its request path."
-        )),
-        "{error}"
-    );
+    assert_eq!(error.kind(), ErrorKind::DataInvalid, "{error}");
+    assert!(error.message().starts_with(expected_message), "{error}");
 
     let _ = call_storage_method(storage, method, &format!("{prefix_root}/u/")).await;
     let request_lines = listener.take_request_lines();

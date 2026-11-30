@@ -46,13 +46,7 @@ mod wire_path_tests;
 ))]
 pub(crate) mod wire_test_support;
 
-#[cfg(any(
-    feature = "opendal-s3",
-    feature = "opendal-gcs",
-    feature = "opendal-oss"
-))]
-pub(crate) use redact::redacted_location;
-pub(crate) use redact::{RedactedError, RedactingRetryInterceptor};
+pub(crate) use redact::{RedactedError, RedactingRetryInterceptor, redacted_location};
 #[cfg(feature = "opendal-azdls")]
 pub(crate) use wire_path::reject_dot_segments;
 #[cfg(any(

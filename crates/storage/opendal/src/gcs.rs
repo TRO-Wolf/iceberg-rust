@@ -94,7 +94,10 @@ pub(crate) fn gcs_config_build(cfg: &GcsConfig, path: &str) -> Result<Operator> 
     let bucket = url.host_str().ok_or_else(|| {
         Error::new(
             ErrorKind::DataInvalid,
-            format!("Invalid gcs url: {path}, bucket is required"),
+            format!(
+                "Invalid gcs url: {}, bucket is required",
+                redacted_location(path)
+            ),
         )
     })?;
 

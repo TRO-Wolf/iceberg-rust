@@ -523,10 +523,12 @@ location check never saw these paths: they come from the server's listing.
 **Ruling.** No request may go out with a changed path, for any path, including a listed one.
 
 **Mechanism: per-site checks.** Decided from these facts:
-- Only two places send a listed path: the `stat` fan-out of `list` (`storage_impl.rs` `list`, then
-  `lib.rs` `stat_incomplete_list_entries`) and the deletes of `delete_prefix`. Round 1 used
-  `Operator::remove_all`, whose list-and-delete runs inside OpenDAL. No other caller in the crate sends a
-  server-provided path (`git grep` for `op.` calls in `storage_impl.rs` and `lib.rs`).
+- In the fork's own code, only two places send a listed path: the `stat` fan-out of `list`
+  (`storage_impl.rs` `list`, then `lib.rs` `stat_incomplete_list_entries`) and the deletes of
+  `delete_prefix`. Round 1 used `Operator::remove_all`, whose list-and-delete runs inside OpenDAL. No
+  other caller in the crate sends a server-provided path (`git grep` for `op.` calls in
+  `storage_impl.rs` and `lib.rs`). **Corrected in round 3 (§13.1):** a third place is inside OpenDAL.
+  Its emulated recursive listing lists each listed directory before the fork sees that entry.
 - An OpenDAL layer would return an `opendal::Error`. `from_opendal_error` maps every OpenDAL error to
   `Unexpected`, so a layer could not fail `DataInvalid` without a marker in that conversion. A per-site
   check returns `DataInvalid` directly.
@@ -581,11 +583,16 @@ included, in the S3, GCS and OSS resolve errors (`a91477cbc` `lib.rs:559`, `:592
 - **Password.** When the text before the first `:` after `://` holds none of `@`, `/`, `?` and `#`, the
   text from that `:` to the **last** `@` becomes `REDACTED`. So a password with `/`, `?`, `#`, `@`, `"`,
   a space or a control character is removed whole. A location that also has `@` later is over-redacted
-  (`s3://u:p@b/k@x` gives `s3://u:REDACTED@x`); that hides text and never shows a secret.
+  (`s3://u:p@b/k@x` gives `s3://u:REDACTED@x`); that hides text and never shows a secret. Round 3
+  (Critic G4) adds two malformed shapes that are over-redacted the same way:
+  `s3://bucket:9000/a@b` gives `s3://bucket:REDACTED@b`, and `s3://[::1]/a@b/../c` gives
+  `s3://[:REDACTED@b/../c`.
 - **Fragment.** From the first `#`: `#REDACTED` (or `#` when empty).
 - **Query.** From the first `?` before the fragment: each `&` pair goes through the same allowlist rule
   as the redactor (§3.3 of STORAGE-ERROR-URL-REDACT-1), so a name stays and a value is `REDACTED` unless
-  the name is on Java's list.
+  the name is on Java's list. **Accepted exception (round 3, Critic G3):** the value of each of the 34
+  names on Java's `UrlSanitizer` list is kept, whatever it holds. So `?sv=…` is kept, and
+  `?prefix=https://u:SECRET@h/` keeps its value, password included. That is Java's rule.
 - Every character that the redactor treats as a URL end is percent-encoded in what is kept, so the text
   holds no raw control character. This replaces `escape_debug` (a tab in a container now reads `%09`).
 
@@ -732,3 +739,263 @@ mutants not listed here target code round 2 did not change; they were not re-run
 | `git diff --check` | 0 |
 
 The round-2 old tree and mutants used `unit12/r2/tgt-old`, deleted after the runs.
+
+## 13. Round 3 (Critic follow-ups)
+
+The Critic re-reviewed `2bda9a83e` and converged with no S1 or S2. It confirmed that no request goes out
+with a changed path, that `delete_prefix` matches `remove_all` on every success path it tried, and that
+`redacted_location` leaked nothing over 42 inputs. Its evidence is in `u12c/r2/`. Round 3 is a new
+commit on top of `2bda9a83e`.
+
+### 13.1 G1: listed paths outside the prefix
+
+**Finding (`u12c/r2/out/new-azdls-flat-lister.txt`).**
+- Azure and fs have no native recursive listing, so OpenDAL emulates it. `CompleteLayer::complete_list`
+  uses `FlatLister` when `list_with_recursive` is false (`layers/complete.rs`). Memory, S3, GCS and OSS
+  list natively.
+- The emulation lists each directory it finds **before** the fork sees that directory's entry.
+- The probe: the listing of `w/t` returned the directory `w/t/../../other`. OpenDAL sent
+  `GET /myfs?resource=filesystem&recursive=false&directory=w/t/../../other`, and that listing returned
+  `other/secret1.parquet`. `delete_prefix` sent `DELETE /myfs/other/secret1.parquet`, and only then
+  failed on the directory entry.
+- No path was changed on the wire, so the F1 class stays closed. But a hostile or odd listing could make
+  `delete_prefix` delete outside its prefix.
+
+**What OpenDAL still sends.** The emulated `GET …&directory=<listed directory>` happens inside OpenDAL,
+before any fork check. It only reads, and the directory goes in the query, so the path is not changed.
+`list` and `delete_prefix` cannot see or stop it. Recorded.
+
+**The rule.** `storage_impl.rs` `reject_listed_path_outside_prefix`. A listed path is under the prefix
+when either:
+- the normalized prefix is `/` (a root listing); or
+- the listed path starts with the normalized prefix.
+
+The normalized prefix is `opendal::raw::normalize_path` of the prefix the call lists: for
+`delete_prefix`, the prefix with its `/`; for `list`, the list root. The rule is decided from what the
+listers return in the matrix below:
+- the prefix's own directory entry (`w/t/`), from S3 directory markers and the Azure emulation;
+- keys such as `w/t//x`;
+- the Azure root entry `/` under a root listing;
+- fs and memory paths relative to the operator root.
+
+All of these are accepted, and every outcome below is unchanged.
+- `list` checks every entry, before it skips directories and before the `stat` fan-out.
+- `delete_prefix` checks every listed path before the dot-segment check and before its delete.
+- Both fail `DataInvalid`: `Location <listed location> from the listing of <prefix location> is not
+  under that prefix.` Both locations go through `redacted_location`.
+- The dot-segment check of §12.1 stays.
+
+**Identical-outcome matrix.** `unit12/r3/probe/r3_matrix.rs` (scratch, not committed) is my version of
+the Critic's probe, which it adapts. It runs `delete_prefix` and `list`, and records the result, the
+keys left, and the request lines. The `list` lines are sorted, because the `stat` fan-out is concurrent.
+- **memory:** 7 prefixes over 10 keys, including a file `w/t`, directory markers and the root.
+- **fs:** 8 prefixes, including the root, a prefix that is a file, and empty directories.
+- **S3 path style:** 8 listings, each with sizes 7 and 0: one key, three keys, directory markers, 1001
+  and 2001 keys (batch delete), `w/t//x`, the root, and no trailing slash.
+- **OSS:** 4 listings × 2 sizes.
+- **GCS:** 3 listings.
+- **Azure:** nested directories (the emulated recursion), no trailing slash, the root, and a flat
+  directory.
+The result is in §13.6.
+
+**Tests.**
+- Azure, the Critic's shape: the listing of `warehouse/v` returns the directory
+  `warehouse/v/../../other`, and its listing returns `other/secret1.parquet` and `other/secret2.parquet`.
+  `test_azdls_delete_prefix_rejects_a_listed_path_outside_its_prefix` and
+  `test_azdls_list_rejects_a_listed_path_outside_its_prefix` require no request line that names a
+  secret, the outside-prefix error, and the positive control on `warehouse/u/`.
+- S3: the listing of `warehouse/v/` returns `other/secret.parquet`.
+  `test_s3_delete_prefix_rejects_a_listed_key_outside_its_prefix` and
+  `test_s3_list_rejects_a_listed_key_outside_its_prefix`.
+- `storage_impl.rs` `test_listed_paths_must_lie_under_the_normalized_listed_prefix`: the admitted
+  shapes above, rejected shapes (`other/…`, `w/t` without its slash, `w/tx/…`, `/` under `w/t/`), and
+  that both locations in the message are redacted.
+
+### 13.2 G2: every location in error text
+
+Every place in this crate that prints a location, a path or a configured endpoint in an error message
+now uses `redacted_location`:
+- `storage_impl.rs`: both `Cannot create …` messages of `write_new`, `list stat did not produce metadata
+  for …`, and the new outside-prefix message;
+- `azdls.rs`: `Line terminator in path`, `Path does not start with`, `No container or filesystem name in
+  path`, and both configured-endpoint messages (`Endpoint … does not use the expected http scheme`,
+  `Endpoint suffix … used with configured endpoint`);
+- `s3.rs`, `gcs.rs`, `oss.rs`: the missing-bucket messages of `*_config_build`;
+- round 2's sites (the dot-segment message, `location_bucket`, `s3_resolve`, `gcs_resolve`,
+  `oss_resolve`).
+
+The grep was for `format!`, `Error::new` and `ensure_data_valid!` in production code, for text that
+prints a location, path, endpoint or URL. The remaining hits print a scheme, a bucket host, an account
+name or a host, none of which can carry a password.
+
+Tests (the Critic's inputs and more):
+- `azdls::test_azdls_location_errors_show_no_user_info_password_query_value_or_fragment`: six locations.
+  They are `…:SECRET1@…/a\nb`, `…://:SECRET2@…/x`, `…:SECRET3@…/../x`, `…/a\rb?sig=SECRET4`,
+  `…/../x?sig=SECRET5#SECRET6` and `Abfs://myfs:SECRET7@…/x`. Each gets its exact expected message and
+  no `SECRET` in `{:?}`.
+- `azdls::test_azdls_configured_endpoint_errors_show_no_user_info_password`: both endpoint messages,
+  exact.
+- `storage_impl.rs` `test_write_new_conflict_on_memory_redacts_the_location` (memory lacks
+  `if_not_exists`, so this takes the fallback branch) and `test_write_new_conflict_on_fs_redacts_the_location`
+  (the `ConditionNotMatch` branch).
+
+Not pinned by a test, because no `Storage` input reaches them:
+- `list stat did not produce metadata` (the slot is always filled, or the call has already failed);
+- the three `*_config_build` missing-bucket messages (the resolvers already proved the bucket).
+
+**Found, not fixed:** OpenDAL's own error context prints the relative key as `path: …`
+(`{ service: fs, path: tmp/…/a.parquet?sig=FsSecret }` in the fs test). That text is in the error's
+source chain. It is not URL-shaped, so `RedactedError` (STORAGE-ERROR-URL-REDACT-1) keeps it. A key with
+`?sig=` text therefore shows in the source chain of an I/O error. Fixing it would change the redaction
+rule of that unit, which is outside this ruling.
+
+### 13.3 G5: mutants that survived
+
+- **D5** (GCS listed paths exempt): `gcs::test_gcs_delete_prefix_rejects_a_listed_dot_segment_key_although_gcs_encodes_it`
+  and `gcs::test_gcs_list_rejects_a_listed_dot_segment_key_although_gcs_encodes_it` pin the documented
+  over-rejection (§12.1).
+- **D9, D10:** `redact.rs` `test_a_location_user_and_query_names_keep_their_terminators_encoded`.
+- **D3** (the "prefix is not a directory" branch of `delete_prefix`) is **reachable**, so it stays:
+  - `CompleteLayer::complete_stat` passes any non-file mode through for a path that ends in `/` when the
+    service has `create_dir`.
+  - OpenDAL fs `fs_stat` trims the `/` and returns `EntryMode::Unknown` for anything that is neither a
+    file nor a directory (`services/fs/core.rs:72-81`).
+  - So `delete_prefix("file:///…/sock")`, where `sock` is a Unix socket, takes the branch.
+  - The fs deleter then removes the socket (`services/fs/deleter.rs`).
+  - `remove_all` has the same branch.
+  - Test: `storage_impl.rs` `test_delete_prefix_on_fs_deletes_a_prefix_that_is_neither_a_file_nor_a_directory`
+    (Unix only). It binds a `UnixListener` at the prefix and requires `Ok` and the socket gone.
+
+### 13.4 G6: dead-code warnings
+
+`storage_impl.rs` now calls `redacted_location` in every build, so the warnings are gone.
+
+Lib-only `cargo check -p iceberg-storage-opendal --lib --no-default-features [--features X]`, for X in
+none, fs, memory, azdls, s3, gcs and oss, gives exactly the warnings of `699d22be9`
+(`unit12/r3/libonly-699d22be9.txt` against `unit12/r3/libonly-r3.txt`, 0 diff lines).
+
+### 13.5 Records (accepted)
+
+- **G3:** `redacted_location` keeps the values of the 34 query names on Java's `UrlSanitizer` list
+  (§12.2). Stated in R131.
+- **G4:** two malformed shapes are over-redacted with no leak (§12.2): `s3://bucket:9000/a@b` and
+  `s3://[::1]/a@b/../c`.
+
+### 13.6 Evidence
+
+Population: `cargo test -p iceberg-storage-opendal --all-features --lib`, **175** (round 2's 162 plus
+13). The 13 are:
+- 6 listing wire tests: Azure ×2 and S3 ×2 outside the prefix, GCS ×2 for the over-rejection;
+- 2 Azure error-text tests;
+- 4 `storage_impl.rs` tests: memory and fs `write_new`, the fs socket, and the containment rule;
+- 1 `redact.rs` test.
+
+Files at round 3 (lines): `storage_impl.rs` 428, `azdls.rs` 966, `utils.rs` 213, `s3.rs` 440,
+`gcs.rs` 155, `oss.rs` 111, `lib.rs` 1862 (unchanged, at its ceiling), `utils/redact.rs` 770,
+`utils/wire_path.rs` 354, `utils/wire_path_tests.rs` 686, `utils/wire_test_support.rs` 782,
+`azdls/wire_path_tests.rs` 336.
+
+**Red on `2bda9a83e`.** `unit12/scripts/make_oldtree_r3.py 2bda9a83e` extracts `git archive 2bda9a83e`
+to `unit12/r3/oldtree` and copies in the three round-3 test files. It asserts that every other file
+under `crates/storage/opendal/src` equals `2bda9a83e`. The tests added to `storage_impl.rs` and
+`redact.rs` live in production files, so they do not run there; mutants C3-C6, D3, D9, D10, S1 and S2
+cover them. Built in `unit12/r3/tgt`; the log shows
+`Compiling iceberg-storage-opendal v0.9.1 (…/unit12/r3/oldtree/crates/storage/opendal)`.
+
+Population **170**. Result: **6 red out of 170** (`unit12/r3/old-red.log`): the 4 outside-prefix tests
+and the 2 Azure error-text tests. The two GCS tests are green there by design: `2bda9a83e` already
+over-rejects that path, and these tests pin that. Failure text:
+
+```
+test_azdls_delete_prefix_rejects_a_listed_path_outside_its_prefix … wire_test_support.rs:753:5:
+DeletePrefix of abfs://myfs@myaccount.dfs.core.windows.net/warehouse/v/ sent a request for a listed path: ["HEAD /myfs/warehouse/v?action=getStatus HTTP/1.1", "GET /myfs?resource=filesystem&recursive=false&directory=warehouse/v HTTP/1.1", "GET /myfs?resource=filesystem&recursive=false&directory=warehouse/v/../../other HTTP/1.1", "DELETE /myfs/other/secret1.parquet HTTP/1.1", …]
+
+test_azdls_list_rejects_a_listed_path_outside_its_prefix …
+List of abfs://myfs@myaccount.dfs.core.windows.net/warehouse/v/ sent a request for a listed path: [… "GET …&directory=warehouse/v/../../other HTTP/1.1", "HEAD /myfs/other/secret1.parquet?action=getStatus HTTP/1.1", …]
+
+test_s3_delete_prefix_rejects_a_listed_key_outside_its_prefix …
+DeletePrefix of s3://bucket/warehouse/v/ sent a request for a listed path: [… "DELETE /bucket/other/secret.parquet HTTP/1.1"]
+
+test_s3_list_rejects_a_listed_key_outside_its_prefix …
+List of s3://bucket/warehouse/v/ sent a request for a listed path: [… "HEAD /bucket/other/secret.parquet HTTP/1.1"]
+
+test_azdls_location_errors_show_no_user_info_password_query_value_or_fragment … wire_path_tests.rs:308:9:
+DataInvalid => AzureStoragePath: Line terminator in path: abfs://myfs:SECRET1@myaccount.dfs.core.windows.net/a\nb
+
+test_azdls_configured_endpoint_errors_show_no_user_info_password … wire_path_tests.rs:333:9:
+DataInvalid => Storage::Azdls: Endpoint http://u:SECRET8@myaccount.dfs.core.windows.net does not use the expected http scheme https.
+```
+
+On the fixed code, the Azure outside-prefix tests still see the read-only
+`GET …&directory=warehouse/v/../../other` that OpenDAL's emulation sends (§13.1). They see no request
+that names a secret.
+
+**Identical-outcome matrix.** The probe ran in both trees, in the same target directory:
+`unit12/r3/oldtree` (`2bda9a83e` production) and `unit12/r3/newtree` (round 3). Each run printed its own
+`Compiling` line (`unit12/r3/matrix-old.log`, `matrix-new.log`). Outputs: `unit12/r3/out/{old,new}-*.txt`.
+
+| Backend | Result |
+|---|---|
+| S3 path style (16 runs, `delete_prefix` and `list` each) | identical, 150 lines |
+| OSS (8 runs) | identical, 61 lines |
+| GCS (3 runs) | identical, 20 lines |
+| memory (14 runs) | identical, 28 lines |
+| fs (16 runs) | identical, 32 lines |
+| Azure (4 runs) | identical, 58 lines |
+
+Before the `list` lines were sorted, one comparison of two runs on the same code differed only in the
+order of concurrent `HEAD` lines. Sorting removes that; the rows above are from the sorted probe.
+
+**Mutants.** Harness as before, `MUTANTS_MODULE=mutants_r3` (`unit12/scripts/mutants_r3.py`), on
+`unit12/r3/newtree` in `unit12/r3/tgt`. Every run printed its own `Compiling` line. The final restore
+run gave **175 passed, 0 failed**. Population **175**. Logs: `unit12/r3/mutants.out`,
+`unit12/r3/mutlogs/`.
+
+| Mutant | Result | Red tests |
+|---|---|---|
+| M1 location check removed (re-run) | 22 red out of 175 | every test that expects a location rejection |
+| L1 `list` dot check on listed paths removed (re-run) | 4 red out of 175 | the `list` dot-segment tests (S3, OSS, Azure, GCS) |
+| L2 `delete_prefix` dot check on listed paths removed (re-run) | 4 red out of 175 | the `delete_prefix` dot-segment tests (S3, OSS, Azure, GCS) |
+| C1 `list` containment removed | 2 red out of 175 | Azure and S3 `list` outside-prefix tests |
+| C2 `delete_prefix` containment removed | 2 red out of 175 | Azure and S3 `delete_prefix` outside-prefix tests |
+| C3 no root exception | 1 red out of 175 | `test_listed_paths_must_lie_under_the_normalized_listed_prefix` |
+| C4 prefix not normalized | 5 red out of 175 | the 4 Azure listing tests (the Azure prefix starts with `/`), the rule test |
+| C5 prefix compared without its `/` | 1 red out of 175 | the rule test (`w/tx/…`) |
+| C6 containment message not redacted | 1 red out of 175 | the rule test |
+| D3 "prefix is not a directory" branch removed | 1 red out of 175 | `test_delete_prefix_on_fs_deletes_a_prefix_that_is_neither_a_file_nor_a_directory` |
+| D5 listed paths exempt on GCS | 2 red out of 175 | the two GCS over-rejection tests |
+| D9 user name not encoded | 1 red out of 175 | `test_a_location_user_and_query_names_keep_their_terminators_encoded` |
+| D10 query names and kept values not encoded | 1 red out of 175 | the same test |
+| S1 `write_new` conflict message raw | 1 red out of 175 | `test_write_new_conflict_on_fs_redacts_the_location` |
+| S2 `write_new` fallback message raw | 1 red out of 175 | `test_write_new_conflict_on_memory_redacts_the_location` |
+| S3 line-terminator message raw | 1 red out of 175 | the Azure location-error test |
+| S4 missing-container message raw | 1 red out of 175 | the Azure location-error test |
+| S5 scheme-prefix message raw | 2 red out of 175 | the Azure location-error test, `azdls::tests::…rejects_control_character_in_scheme_separator` |
+| S6 endpoint-scheme message raw | 1 red out of 175 | the Azure endpoint-error test |
+| S7 endpoint-suffix message raw | 1 red out of 175 | the Azure endpoint-error test |
+| W1 listener on port 9 (re-run) | 16 red out of 175 | every wire test with a positive control |
+
+The round-2 mutants not listed here target code round 3 did not change. They were not re-run.
+
+**Lib-only warnings:** identical to `699d22be9` for every feature subset (§13.4).
+
+**Test-build warnings:** azdls 1 (`is_truthy`), s3 0, gcs 1 (`closed_local_port`), oss 2 (`is_truthy`,
+`closed_local_port`). All are pre-existing. The `storage_impl.rs` unused `use super::*` of earlier rounds
+is gone, because a test there now runs in every feature set. The fs-only and memory-only test builds
+still fail in the `reqsign` dev-dependency, as at `699d22be9`.
+
+**Gates (round 3).**
+
+| Gate | Exit |
+|---|---|
+| `cargo test -p iceberg-storage-opendal --all-features --lib` | 0 (175 passed) |
+| `… --no-default-features --features opendal-azdls --lib` | 0 (102 passed) |
+| `… --no-default-features --features opendal-s3 --lib` | 0 (69 passed) |
+| `make check` | 0 (`rust-file-size: 731 files clean`) |
+| `make check-matrix-anchors` | 0 |
+| `typos` | 0 |
+| `cargo deny check` | 0 (`advisories ok, bans ok, licenses ok, sources ok`) |
+| `cargo check --workspace --no-default-features` | 0, no warnings |
+| `git diff --check` | 0 |
+
+`unit12/r3/tgt` and `unit12/r3/tgt-check` were deleted after the runs.

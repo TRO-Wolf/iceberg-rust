@@ -130,7 +130,10 @@ pub(crate) fn s3_config_build(
     let bucket = url.host_str().ok_or_else(|| {
         Error::new(
             ErrorKind::DataInvalid,
-            format!("Invalid s3 url: {path}, missing bucket"),
+            format!(
+                "Invalid s3 url: {}, missing bucket",
+                redacted_location(path)
+            ),
         )
     })?;
 

@@ -26,7 +26,8 @@ use opendal::raw::oio::List;
 use opendal::raw::{Access, OpList, normalize_path};
 
 use super::utils::{
-    RedactedError, from_opendal_error, join_list_location, reject_listed_dot_segments,
+    RedactedError, from_opendal_error, join_list_location, redacted_location,
+    reject_listed_dot_segments,
 };
 use super::{
     OpenDalReader, OpenDalStorage, OpenDalWriter, buffer_to_bytes,
@@ -87,7 +88,10 @@ impl Storage for OpenDalStorage {
             {
                 Err(Error::new(
                     ErrorKind::PreconditionFailed,
-                    format!("Cannot create {path}: file already exists"),
+                    format!(
+                        "Cannot create {}: file already exists",
+                        redacted_location(path)
+                    ),
                 )
                 .with_source(RedactedError::new(&error)))
             }
@@ -95,7 +99,10 @@ impl Storage for OpenDalStorage {
                 if self.exists(path).await? {
                     return Err(Error::new(
                         ErrorKind::PreconditionFailed,
-                        format!("Cannot create {path}: file already exists"),
+                        format!(
+                            "Cannot create {}: file already exists",
+                            redacted_location(path)
+                        ),
                     ));
                 }
                 self.write(path, bs).await
@@ -139,11 +146,9 @@ impl Storage for OpenDalStorage {
             .map_err(from_opendal_error)?;
         let mut deleter = op.deleter().await.map_err(from_opendal_error)?;
         while let Some(entry) = lister.next().await.map_err(from_opendal_error)? {
-            reject_listed_dot_segments(
-                self,
-                &join_list_location(base, entry.path()),
-                entry.path(),
-            )?;
+            let listed_location = join_list_location(base, entry.path());
+            reject_listed_path_outside_prefix(path, &listed_location, entry.path(), &prefix)?;
+            reject_listed_dot_segments(self, &listed_location, entry.path())?;
             deleter
                 .delete(entry.path())
                 .await
@@ -182,6 +187,12 @@ impl Storage for OpenDalStorage {
         let mut need_stat: Vec<(usize, String)> = Vec::new();
 
         for entry in entries {
+            reject_listed_path_outside_prefix(
+                path,
+                &join_list_location(base, entry.path()),
+                entry.path(),
+                &list_root,
+            )?;
             let list_meta = entry.metadata();
             // Skip directory markers and delete-marker entries (not live files).
             if !list_meta.is_file() || list_meta.is_deleted() {
@@ -214,7 +225,10 @@ impl Storage for OpenDalStorage {
             let (size, created_at_millis) = meta.ok_or_else(|| {
                 Error::new(
                     ErrorKind::Unexpected,
-                    format!("list stat did not produce metadata for {location}"),
+                    format!(
+                        "list stat did not produce metadata for {}",
+                        redacted_location(&location)
+                    ),
                 )
             })?;
             files.push(FileInfo::new(location, size, created_at_millis));
@@ -231,6 +245,26 @@ impl Storage for OpenDalStorage {
     fn new_output(&self, path: &str) -> Result<OutputFile> {
         Ok(OutputFile::new(Arc::new(self.clone()), path.to_string()))
     }
+}
+
+fn reject_listed_path_outside_prefix(
+    listed_prefix_location: &str,
+    listed_location: &str,
+    listed_path: &str,
+    listed_prefix: &str,
+) -> Result<()> {
+    let normalized_prefix = normalize_path(listed_prefix);
+    if normalized_prefix == "/" || listed_path.starts_with(&normalized_prefix) {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::DataInvalid,
+        format!(
+            "Location {} from the listing of {} is not under that prefix.",
+            redacted_location(listed_location),
+            redacted_location(listed_prefix_location)
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -265,5 +299,130 @@ mod tests {
             storage.read(path).await.expect("winner bytes intact"),
             first
         );
+    }
+
+    #[cfg(feature = "opendal-memory")]
+    #[tokio::test]
+    async fn test_write_new_conflict_on_memory_redacts_the_location() {
+        let storage = memory_storage();
+        let path = "memory:/a.parquet?sig=MemorySecret";
+        storage
+            .write_new(path, Bytes::from("first"))
+            .await
+            .expect("create-new on absent path succeeds");
+        let error = storage
+            .write_new(path, Bytes::from("second"))
+            .await
+            .expect_err("create-new on existing path fails");
+        assert_eq!(error.kind(), ErrorKind::PreconditionFailed);
+        assert_eq!(
+            error.message(),
+            "Cannot create memory:/a.parquet?sig=REDACTED: file already exists"
+        );
+    }
+
+    #[cfg(feature = "opendal-fs")]
+    fn fs_scratch_directory(name: &str) -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "iceberg-storage-opendal-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("create the scratch directory");
+        directory
+    }
+
+    #[cfg(feature = "opendal-fs")]
+    #[tokio::test]
+    async fn test_write_new_conflict_on_fs_redacts_the_location() {
+        let directory = fs_scratch_directory("write-new-conflict");
+        let storage = OpenDalStorage::LocalFs {
+            operator_cache: crate::OperatorCache::default(),
+        };
+        let path = format!("file://{}/a.parquet?sig=FsSecret", directory.display());
+        storage
+            .write_new(&path, Bytes::from("first"))
+            .await
+            .expect("create-new on absent path succeeds");
+        let error = storage
+            .write_new(&path, Bytes::from("second"))
+            .await
+            .expect_err("create-new on existing path fails");
+        let _ = std::fs::remove_dir_all(&directory);
+        assert_eq!(error.kind(), ErrorKind::PreconditionFailed);
+        assert!(!error.message().contains("FsSecret"), "{error:?}");
+        assert_eq!(
+            error.message(),
+            format!(
+                "Cannot create file://{}/a.parquet?sig=REDACTED: file already exists",
+                directory.display()
+            )
+        );
+    }
+
+    #[cfg(all(unix, feature = "opendal-fs"))]
+    #[tokio::test]
+    async fn test_delete_prefix_on_fs_deletes_a_prefix_that_is_neither_a_file_nor_a_directory() {
+        let directory = fs_scratch_directory("delete-prefix-socket");
+        let socket = directory.join("t");
+        let _listener =
+            std::os::unix::net::UnixListener::bind(&socket).expect("bind a socket at the prefix");
+        let storage = OpenDalStorage::LocalFs {
+            operator_cache: crate::OperatorCache::default(),
+        };
+
+        let deleted = storage
+            .delete_prefix(&format!("file://{}", socket.display()))
+            .await;
+
+        let socket_remains = socket.exists();
+        let _ = std::fs::remove_dir_all(&directory);
+        assert!(deleted.is_ok(), "{deleted:?}");
+        assert!(!socket_remains, "the prefix itself was not deleted");
+    }
+
+    #[test]
+    fn test_listed_paths_must_lie_under_the_normalized_listed_prefix() {
+        for (listed_path, listed_prefix) in [
+            ("w/t/a.parquet", "w/t/"),
+            ("w/t/", "w/t/"),
+            ("w/t//a.parquet", "w/t/"),
+            ("w/t/a.parquet", "/w/t/"),
+            ("w/t/a.parquet", "//w//t/"),
+            ("other/a.parquet", "/"),
+            ("other/a.parquet", ""),
+        ] {
+            assert!(
+                reject_listed_path_outside_prefix(
+                    "s3://b/p/",
+                    "s3://b/x",
+                    listed_path,
+                    listed_prefix
+                )
+                .is_ok(),
+                "{listed_path:?} under {listed_prefix:?}"
+            );
+        }
+        for (listed_path, listed_prefix) in [
+            ("other/a.parquet", "w/t/"),
+            ("w/t", "w/t/"),
+            ("w/tx/a.parquet", "w/t/"),
+            ("/", "w/t/"),
+        ] {
+            let error = reject_listed_path_outside_prefix(
+                "s3://u:PrefixSecret@b/w/t/?sig=QuerySecret",
+                "s3://u:ListedSecret@b/other/a.parquet#FragmentSecret",
+                listed_path,
+                listed_prefix,
+            )
+            .expect_err("the listed path is outside the prefix");
+            assert_eq!(error.kind(), ErrorKind::DataInvalid);
+            assert_eq!(
+                error.message(),
+                "Location s3://u:REDACTED@b/other/a.parquet#REDACTED from the listing of \
+                 s3://u:REDACTED@b/w/t/?sig=REDACTED is not under that prefix.",
+                "{listed_path:?} under {listed_prefix:?}"
+            );
+        }
     }
 }

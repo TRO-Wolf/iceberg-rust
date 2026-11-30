@@ -29,7 +29,7 @@ use super::{
 use crate::utils::wire_test_support::{
     RequestRecorder, StorageMethod, WireListener, assert_every_method_rejects_before_any_request,
     azdls_listing, check_generated_buckets, check_generated_keys,
-    check_listed_escape_is_rejected_before_it_reaches_the_wire, is_dot_segment_rejection,
+    check_listed_path_is_rejected_before_it_reaches_the_wire, is_dot_segment_rejection,
     plain_http_client, route_cached_operators,
 };
 use crate::{OpenDalStorage, OperatorCache};
@@ -124,12 +124,15 @@ fn listing_azdls_storage(listener: &WireListener) -> OpenDalStorage {
 async fn test_azdls_delete_prefix_rejects_a_listed_name_before_it_deletes_in_another_container() {
     let listener = WireListener::start_with(azdls_listing);
     let storage = listing_azdls_storage(&listener);
-    check_listed_escape_is_rejected_before_it_reaches_the_wire(
+    check_listed_path_is_rejected_before_it_reaches_the_wire(
         &storage,
         &listener,
         StorageMethod::DeletePrefix,
         &format!("abfs://myfs@{ACCOUNT_HOST}/warehouse"),
-        &format!("abfs://myfs@{ACCOUNT_HOST}/warehouse/t/../../../other/victim.parquet"),
+        "t",
+        &format!(
+            "Location abfs://myfs@{ACCOUNT_HOST}/warehouse/t/../../../other/victim.parquet has the dot segment \"..\" in its request path."
+        ),
         "DELETE /myfs/warehouse/u/clean.parquet",
     )
     .await;
@@ -139,12 +142,15 @@ async fn test_azdls_delete_prefix_rejects_a_listed_name_before_it_deletes_in_ano
 async fn test_azdls_list_rejects_a_listed_name_before_its_stat_reaches_another_container() {
     let listener = WireListener::start_with(azdls_listing);
     let storage = listing_azdls_storage(&listener);
-    check_listed_escape_is_rejected_before_it_reaches_the_wire(
+    check_listed_path_is_rejected_before_it_reaches_the_wire(
         &storage,
         &listener,
         StorageMethod::List,
         &format!("abfs://myfs@{ACCOUNT_HOST}/warehouse"),
-        &format!("abfs://myfs@{ACCOUNT_HOST}/warehouse/t/../../../other/victim.parquet"),
+        "t",
+        &format!(
+            "Location abfs://myfs@{ACCOUNT_HOST}/warehouse/t/../../../other/victim.parquet has the dot segment \"..\" in its request path."
+        ),
         "HEAD /myfs/warehouse/u/clean.parquet?action=getStatus HTTP/1.1",
     )
     .await;
@@ -216,4 +222,115 @@ async fn test_azdls_generated_containers_are_rejected_exactly_when_the_path_chan
     )
     .await;
     assert!(rejected > 0, "no generated container is rejected");
+}
+
+#[tokio::test]
+async fn test_azdls_delete_prefix_rejects_a_listed_path_outside_its_prefix() {
+    let listener = WireListener::start_with(azdls_listing);
+    let storage = listing_azdls_storage(&listener);
+    check_listed_path_is_rejected_before_it_reaches_the_wire(
+        &storage,
+        &listener,
+        StorageMethod::DeletePrefix,
+        &format!("abfs://myfs@{ACCOUNT_HOST}/warehouse"),
+        "v",
+        &format!(
+            "Location abfs://myfs@{ACCOUNT_HOST}/other/secret1.parquet from the listing of \
+             abfs://myfs@{ACCOUNT_HOST}/warehouse/v/ is not under that prefix."
+        ),
+        "DELETE /myfs/warehouse/u/clean.parquet",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_azdls_list_rejects_a_listed_path_outside_its_prefix() {
+    let listener = WireListener::start_with(azdls_listing);
+    let storage = listing_azdls_storage(&listener);
+    check_listed_path_is_rejected_before_it_reaches_the_wire(
+        &storage,
+        &listener,
+        StorageMethod::List,
+        &format!("abfs://myfs@{ACCOUNT_HOST}/warehouse"),
+        "v",
+        &format!(
+            "Location abfs://myfs@{ACCOUNT_HOST}/other/secret1.parquet from the listing of \
+             abfs://myfs@{ACCOUNT_HOST}/warehouse/v/ is not under that prefix."
+        ),
+        "HEAD /myfs/warehouse/u/clean.parquet?action=getStatus HTTP/1.1",
+    )
+    .await;
+}
+
+#[test]
+fn test_azdls_location_errors_show_no_user_info_password_query_value_or_fragment() {
+    let (storage, _) = azdls_storage(AzureStorageScheme::Abfs, shared_key_config());
+    for (location, message) in [
+        (
+            format!("abfs://myfs:SECRET1@{ACCOUNT_HOST}/a\nb"),
+            format!(
+                "AzureStoragePath: Line terminator in path: abfs://myfs:REDACTED@{ACCOUNT_HOST}/a%0Ab"
+            ),
+        ),
+        (
+            format!("abfs://:SECRET2@{ACCOUNT_HOST}/x"),
+            format!(
+                "AzureStoragePath: No container or filesystem name in path: abfs://:REDACTED@{ACCOUNT_HOST}/x"
+            ),
+        ),
+        (
+            format!("abfs://myfs:SECRET3@{ACCOUNT_HOST}/../x"),
+            format!("Location abfs://myfs:REDACTED@{ACCOUNT_HOST}/../x has the dot segment"),
+        ),
+        (
+            format!("abfs://myfs@{ACCOUNT_HOST}/a\rb?sig=SECRET4"),
+            format!(
+                "AzureStoragePath: Line terminator in path: abfs://myfs@{ACCOUNT_HOST}/a%0Db?sig=REDACTED"
+            ),
+        ),
+        (
+            format!("abfs://myfs@{ACCOUNT_HOST}/../x?sig=SECRET5#SECRET6"),
+            format!(
+                "Location abfs://myfs@{ACCOUNT_HOST}/../x?sig=REDACTED#REDACTED has the dot segment"
+            ),
+        ),
+        (
+            format!("Abfs://myfs:SECRET7@{ACCOUNT_HOST}/x"),
+            format!(
+                "AzureStoragePath: Path does not start with abfs://: Abfs://myfs:REDACTED@{ACCOUNT_HOST}/x"
+            ),
+        ),
+    ] {
+        let error = storage
+            .create_operator(&location)
+            .expect_err("the location does not resolve");
+        let text = format!("{error:?}");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(error.message().starts_with(&message), "{text}");
+    }
+}
+
+#[test]
+fn test_azdls_configured_endpoint_errors_show_no_user_info_password() {
+    for (endpoint, message) in [
+        (
+            format!("http://u:SECRET8@{ACCOUNT_HOST}"),
+            format!("Storage::Azdls: Endpoint http://u:REDACTED@{ACCOUNT_HOST} does not use the expected http scheme https."),
+        ),
+        (
+            "https://u:SECRET9@example.com".to_string(),
+            "Storage::Azdls: Endpoint suffix core.windows.net used with configured endpoint https://u:REDACTED@example.com.".to_string(),
+        ),
+    ] {
+        let (storage, _) = azdls_storage(AzureStorageScheme::Abfss, AzdlsConfig {
+            endpoint: Some(endpoint),
+            ..shared_key_config()
+        });
+        let error = storage
+            .create_operator(&format!("abfss://myfs@{ACCOUNT_HOST}/x"))
+            .expect_err("the configured endpoint does not match the location");
+        let text = format!("{error:?}");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert_eq!(error.message(), message, "{text}");
+    }
 }
