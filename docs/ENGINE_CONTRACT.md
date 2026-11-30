@@ -115,8 +115,19 @@ Two supported paths, proven equivalent:
    path == built-in scan, live set pinned exactly) *(2026-07-01 note: previously over-claimed as
    deletefilter coverage, then recorded as owed; now landed)*.
 
-Incremental reads: `IncrementalAppendScan` / `IncrementalChangelogScan` (whole-data-file level;
-row-level CDC is an open queue item). Branch/tag reads via `use_ref`.
+Incremental reads: `IncrementalAppendScan` / `IncrementalChangelogScan`. Branch/tag reads via
+`use_ref`. Changelog reads (corrected 2026-11-28):
+
+- The default changelog scan plans whole-data-file tasks. If a non-`replace` snapshot in the
+  range has a delete manifest, the scan fails `FeatureUnsupported`.
+- `with_row_level_deletes(true)` accepts that range. It also plans `ChangelogTaskKind::DeletedRows`
+  tasks for the row-level deletes in the range.
+- `iceberg::arrow::ChangelogReader` reads changelog tasks to Arrow and appends the changelog trio
+  (§3). The stream yields `FeatureUnsupported` when it reaches a `DeletedRows` task. To emit
+  deleted rows, the engine reads that task itself.
+- The library does not pair deletes and inserts into UPDATE_BEFORE / UPDATE_AFTER rows.
+
+Parity scope and status: row R123.
 
 ## 3. Reserved metadata columns
 
@@ -130,7 +141,7 @@ request by field id through `project_field_ids`). The DML-critical set:
 | `_deleted` | `RESERVED_FIELD_ID_DELETED` | changelog / deleted-row exposure |
 | `_spec_id` | `RESERVED_FIELD_ID_SPEC_ID` | partition-spec provenance |
 | `_partition` | `RESERVED_FIELD_ID_PARTITION` | partition struct (routing; delete-file stamping) |
-| changelog trio | `RESERVED_FIELD_ID_CHANGE_TYPE` / `RESERVED_FIELD_ID_CHANGE_ORDINAL` / `RESERVED_FIELD_ID_COMMIT_SNAPSHOT_ID` (columns `_change_type` / `_change_ordinal` / `_commit_snapshot_id`) | CDC reads |
+| changelog trio | `RESERVED_FIELD_ID_CHANGE_TYPE` / `RESERVED_FIELD_ID_CHANGE_ORDINAL` / `RESERVED_FIELD_ID_COMMIT_SNAPSHOT_ID` (columns `_change_type` / `_change_ordinal` / `_commit_snapshot_id`) | CDC reads; `ChangelogReader` appends them (§2) |
 | delete-file schema | `RESERVED_FIELD_ID_DELETE_FILE_PATH` (`file_path`) / `RESERVED_FIELD_ID_DELETE_FILE_POS` (`pos`) — NOT `RESERVED_FIELD_ID_POS`, which is the different `_pos` metadata column | writing position-delete files (2147483546 / 2147483545) |
 
 The engine-boundary proof (#116): scan `_file`/`_pos` → write position-delete → `RowDelta` commit
@@ -262,6 +273,9 @@ grow MERGE semantics; it will not (out of parity scope).
   partition-aware `TaskWriter` (`task_writer.rs`) consumes the precomputed `_partition` column
   and routes per row. Clustered input may use the cheaper clustered writer.
 - Sort-order application before write is engine-owned; core records the order.
+- An engine that builds its own data-file `ParquetWriterBuilder` must pass
+  `with_metrics_config(MetricsConfig::for_table(metadata)?)`. `ParquetWriterBuilder::new` keeps the
+  static `truncate(16)` default and ignores `write.metadata.metrics.*`. Position deletes: §7a.
 
 ### 7a. Partition-spec identity on every written file · **NORMATIVE (2026-07-25)**
 
@@ -348,7 +362,7 @@ partition, …)` — so a Java-written file can never claim a spec the table doe
   The read side can bind a position delete to one data file by the `referenced_data_file` field or by
   EQUAL `file_path` column bounds. Fork writers (2026-08-03 QB Leg B) **do** emit exact full
   `file_path` bounds via `position_delete_writer_properties()` (`set_statistics_truncate_length(None)`)
-  combined with `MetricsConfig::for_position_delete` (Full mode) — so the equal-bounds leg works for
+  combined with `MetricsConfig::for_position_delete_table` (Full mode) — so the equal-bounds leg works for
   single-path / file-granularity deletes. They still do **not** set `referenced_data_file` (Java
   `PositionDeleteWriter` through 1.11.0 never does for parquet position deletes; only the V3 DV
   writer does). A multi-file partition-granularity delete with unequal path bounds still routes by
@@ -361,8 +375,9 @@ partition, …)` — so a Java-written file can never claim a spec the table doe
   did: the property is not persisted when unset and the two Java defaults DISAGREE —
   `TableProperties.DELETE_GRANULARITY_DEFAULT` is PARTITION while `SparkWriteConf.deleteGranularity()`
   defaults to FILE, and Spark writes FILE. (Bytecode-verified by the RePark consumer, 2026-07-25.)
-- Keep `MetricsConfig::for_position_delete` **and** `position_delete_writer_properties()` so
-  `file_path`/`pos` bounds stay Full **and** exact (pruning + equal-bounds routing).
+- Keep `MetricsConfig::for_position_delete_table(metadata)` (Java `forPositionDelete(Table)`) **and**
+  `position_delete_writer_properties()` so `file_path`/`pos` bounds stay Full **and** exact (pruning +
+  equal-bounds routing).
 
 ## 8. Commit semantics
 
@@ -491,4 +506,5 @@ fails after drop.
       landed/absent/still-unknown in-process); the row stays 🟡 only for the credentialed
       real-catalog slice.
 - [ ] `TransactionAction` `pub` (pull-based, per the re-anchor) → document custom commit actions.
-- [ ] Row-level CDC changelog lands → extend §2/§3 changelog guidance.
+- [x] Changelog guidance in §2/§3 covers `ChangelogReader` and the opt-in row-level task
+      taxonomy (2026-11-28). What the reader still refuses: §2 and row R123.
