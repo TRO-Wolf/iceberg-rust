@@ -15,14 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::str::FromStr;
 
-use iceberg::io::{
-    ADLS_ACCOUNT_KEY, ADLS_ACCOUNT_NAME, ADLS_AUTHORITY_HOST, ADLS_CLIENT_ID, ADLS_CLIENT_SECRET,
-    ADLS_CONNECTION_STRING, ADLS_SAS_TOKEN, ADLS_TENANT_ID,
-};
 use iceberg::{Error, ErrorKind, Result};
 use opendal::Configurator;
 use opendal::services::AzdlsConfig;
@@ -31,6 +26,11 @@ use url::Url;
 
 use crate::OperatorCache;
 use crate::utils::from_opendal_error;
+
+mod properties;
+
+use properties::config_for_location;
+pub(crate) use properties::{AzureSasTokens, azdls_storage};
 
 /// Local version of `ensure_data_valid` macro since the iceberg crate's macro
 /// uses `$crate::error::Error` paths that don't resolve from external crates
@@ -41,48 +41,6 @@ macro_rules! ensure_data_valid {
             return Err(Error::new(ErrorKind::DataInvalid, format!($fmt, $($arg)*)));
         }
     };
-}
-
-/// Parses adls.* prefixed configuration properties.
-pub(crate) fn azdls_config_parse(mut properties: HashMap<String, String>) -> Result<AzdlsConfig> {
-    let mut config = AzdlsConfig::default();
-
-    if let Some(_conn_str) = properties.remove(ADLS_CONNECTION_STRING) {
-        return Err(Error::new(
-            ErrorKind::FeatureUnsupported,
-            "Azdls: connection string currently not supported",
-        ));
-    }
-
-    if let Some(account_name) = properties.remove(ADLS_ACCOUNT_NAME) {
-        config.account_name = Some(account_name);
-    }
-
-    if let Some(account_key) = properties.remove(ADLS_ACCOUNT_KEY) {
-        config.account_key = Some(account_key);
-    }
-
-    if let Some(sas_token) = properties.remove(ADLS_SAS_TOKEN) {
-        config.sas_token = Some(sas_token);
-    }
-
-    if let Some(tenant_id) = properties.remove(ADLS_TENANT_ID) {
-        config.tenant_id = Some(tenant_id);
-    }
-
-    if let Some(client_id) = properties.remove(ADLS_CLIENT_ID) {
-        config.client_id = Some(client_id);
-    }
-
-    if let Some(client_secret) = properties.remove(ADLS_CLIENT_SECRET) {
-        config.client_secret = Some(client_secret);
-    }
-
-    if let Some(authority_host) = properties.remove(ADLS_AUTHORITY_HOST) {
-        config.authority_host = Some(authority_host);
-    }
-
-    Ok(config)
 }
 
 /// Parsed + validated AzDLS location, ready for operator build / cache keying.
@@ -96,10 +54,12 @@ impl AzdlsResolved<'_> {
     pub(crate) fn cached_operator(
         &self,
         config: &AzdlsConfig,
+        sas_tokens_by_host: &AzureSasTokens,
         operator_cache: &OperatorCache<AzureStoragePath>,
     ) -> Result<opendal::Operator> {
-        operator_cache
-            .get_or_insert_with(self.path.clone(), || azdls_config_build(config, &self.path))
+        operator_cache.get_or_insert_with(self.path.clone(), || {
+            azdls_config_build(config, sas_tokens_by_host, &self.path)
+        })
     }
 }
 
@@ -134,7 +94,7 @@ pub(crate) fn azdls_create_operator<'a>(
     configured_scheme: &AzureStorageScheme,
 ) -> Result<(opendal::Operator, &'a str)> {
     let resolved = azdls_resolve(absolute_path, config, configured_scheme)?;
-    let op = azdls_config_build(config, &resolved.path)?;
+    let op = azdls_config_build(config, &AzureSasTokens::default(), &resolved.path)?;
     Ok((op, resolved.relative_path))
 }
 
@@ -234,8 +194,12 @@ fn match_path_with_config(
     Ok(())
 }
 
-fn azdls_config_build(config: &AzdlsConfig, path: &AzureStoragePath) -> Result<opendal::Operator> {
-    let mut builder = config.clone().into_builder();
+fn azdls_config_build(
+    config: &AzdlsConfig,
+    sas_tokens_by_host: &AzureSasTokens,
+    path: &AzureStoragePath,
+) -> Result<opendal::Operator> {
+    let mut builder = config_for_location(config, sas_tokens_by_host, path)?.into_builder();
 
     if config.endpoint.is_none() {
         // If no endpoint is provided, we construct it from the fully-qualified path.
@@ -381,74 +345,14 @@ fn validate_storage_and_scheme(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use iceberg::ErrorKind;
     use opendal::Operator;
     use opendal::services::AzdlsConfig;
 
-    use super::{AzureStoragePath, AzureStorageScheme, azdls_config_parse, azdls_create_operator};
+    use super::{AzureSasTokens, AzureStoragePath, AzureStorageScheme, azdls_create_operator};
     use crate::{OpenDalStorage, OperatorCache};
-
-    #[test]
-    fn test_azdls_config_parse() {
-        let test_cases = vec![
-            (
-                "account name and key",
-                HashMap::from([
-                    (super::ADLS_ACCOUNT_NAME.to_string(), "test".to_string()),
-                    (super::ADLS_ACCOUNT_KEY.to_string(), "secret".to_string()),
-                ]),
-                Some(AzdlsConfig {
-                    account_name: Some("test".to_string()),
-                    account_key: Some("secret".to_string()),
-                    ..Default::default()
-                }),
-            ),
-            (
-                "account name and SAS token",
-                HashMap::from([
-                    (super::ADLS_ACCOUNT_NAME.to_string(), "test".to_string()),
-                    (super::ADLS_SAS_TOKEN.to_string(), "token".to_string()),
-                ]),
-                Some(AzdlsConfig {
-                    account_name: Some("test".to_string()),
-                    sas_token: Some("token".to_string()),
-                    ..Default::default()
-                }),
-            ),
-            (
-                "account name and ADD credentials",
-                HashMap::from([
-                    (super::ADLS_ACCOUNT_NAME.to_string(), "test".to_string()),
-                    (super::ADLS_CLIENT_ID.to_string(), "abcdef".to_string()),
-                    (super::ADLS_CLIENT_SECRET.to_string(), "secret".to_string()),
-                    (super::ADLS_TENANT_ID.to_string(), "12345".to_string()),
-                ]),
-                Some(AzdlsConfig {
-                    account_name: Some("test".to_string()),
-                    client_id: Some("abcdef".to_string()),
-                    client_secret: Some("secret".to_string()),
-                    tenant_id: Some("12345".to_string()),
-                    ..Default::default()
-                }),
-            ),
-        ];
-
-        for (name, properties, expected) in test_cases {
-            let config = azdls_config_parse(properties);
-            match expected {
-                Some(expected_config) => {
-                    assert!(config.is_ok(), "Test case {name} failed: {config:?}");
-                    assert_eq!(config.unwrap(), expected_config, "Test case: {name}");
-                }
-                None => {
-                    assert!(config.is_err(), "Test case {name} expected error.");
-                }
-            }
-        }
-    }
 
     #[test]
     fn test_azdls_create_operator() {
@@ -856,6 +760,7 @@ mod tests {
                 account_name: account_name.map(str::to_string),
                 ..Default::default()
             }),
+            sas_tokens_by_host: AzureSasTokens::default(),
             operator_cache: operator_cache.clone(),
         };
         (storage, operator_cache)
