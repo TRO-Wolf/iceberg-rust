@@ -111,8 +111,12 @@ impl HttpFetch for RequestForwarder {
 
 impl RequestForwarder {
     fn to_listeners(decoy: &WireListener) -> Self {
+        Self::to_listeners_for(ACCOUNT_HOST, decoy)
+    }
+
+    fn to_listeners_for(endpoint_host: &str, decoy: &WireListener) -> Self {
         Self {
-            plain_http: Some(plain_http_client(&[ACCOUNT_HOST], decoy.address())),
+            plain_http: Some(plain_http_client(&[endpoint_host], decoy.address())),
             ..Self::default()
         }
     }
@@ -259,32 +263,73 @@ fn cached_operator_count(operator_cache: &OperatorCache<AzureStoragePath>) -> us
         .len()
 }
 
-#[test]
-fn test_location_port_that_java_and_the_url_crate_read_differently_is_data_invalid() {
+const NOT_A_DIGIT: &str = "Port has a character that is not an ASCII digit";
+
+const URL_PARSE_FAILURE: &str = "Failed to parse url";
+
+fn assert_location_port_is_data_invalid(location: &str, message: &str) {
     let (storage, _) = storage_from_props(AzureStorageScheme::Abfss, &[]);
-    for (authority_suffix, message) in [
-        (":84\t43", "Port has a character that is not an ASCII digit"),
-        (":8443\n", "Port has a character that is not an ASCII digit"),
-        (":abc", "Failed to parse url"),
-        (":65536", "Failed to parse url"),
-        (":99999", "Failed to parse url"),
-        (":-1", "Failed to parse url"),
-        (":+443", "Failed to parse url"),
-    ] {
-        let location = location_with(authority_suffix, "a.parquet");
 
-        let error = storage
-            .create_operator(&location)
-            .expect_err("the port must fail closed");
-
-        assert_eq!(error.kind(), ErrorKind::DataInvalid, "{location:?}");
-        assert!(error.message().contains(message), "{location:?}: {error}");
-    }
     let error = storage
-        .create_operator(&"abfss://myfs@[::1]:8443/a.parquet")
-        .expect_err("an IPv6 literal has no account name");
+        .create_operator(&location)
+        .expect_err("the port must fail closed");
+
+    assert_eq!(error.kind(), ErrorKind::DataInvalid, "{location:?}");
+    assert!(error.message().contains(message), "{location:?}: {error}");
+}
+
+#[test]
+fn test_location_port_that_java_also_rejects_is_data_invalid() {
+    for (authority_suffix, message) in [
+        (":84\t43", NOT_A_DIGIT),
+        (":84\n43", NOT_A_DIGIT),
+        (":\t8443", NOT_A_DIGIT),
+        (":abc", URL_PARSE_FAILURE),
+    ] {
+        assert_location_port_is_data_invalid(
+            &location_with(authority_suffix, "a.parquet"),
+            message,
+        );
+    }
+}
+
+#[test]
+fn test_location_port_that_java_accepts_is_data_invalid_in_the_fork() {
+    for (authority_suffix, message) in [
+        (":8443\t", NOT_A_DIGIT),
+        (":8443\n", NOT_A_DIGIT),
+        (":8443\r", NOT_A_DIGIT),
+        (":8443 ", URL_PARSE_FAILURE),
+        (":8443\u{1}", URL_PARSE_FAILURE),
+        (":+443", URL_PARSE_FAILURE),
+        (":-1", URL_PARSE_FAILURE),
+        (":65536", URL_PARSE_FAILURE),
+        (":99999", URL_PARSE_FAILURE),
+    ] {
+        assert_location_port_is_data_invalid(
+            &location_with(authority_suffix, "a.parquet"),
+            message,
+        );
+    }
+    assert_location_port_is_data_invalid("abfss://myfs@[::1]:8443/a.parquet", "No account name");
+}
+
+#[test]
+fn test_location_port_error_redacts_the_location() {
+    let (storage, _) = storage_from_props(AzureStorageScheme::Abfss, &[]);
+    let location =
+        "abfss://fs:pw-secret@myaccount.dfs.core.windows.net:84\t43/a?sig=sig-secret#frag-secret";
+
+    let error = storage
+        .create_operator(&location)
+        .expect_err("the port must fail closed");
+
     assert_eq!(error.kind(), ErrorKind::DataInvalid, "{error}");
-    assert!(error.message().contains("No account name"), "{error}");
+    assert!(error.message().contains(NOT_A_DIGIT), "{error}");
+    let rendered = format!("{error} {error:?}");
+    for secret in ["pw-secret", "sig-secret", "frag-secret"] {
+        assert!(!rendered.contains(secret), "{secret} in {rendered}");
+    }
 }
 
 #[tokio::test]
@@ -524,37 +569,53 @@ fn is_signed_with_local_bearer_token(head: &str) -> bool {
 
 #[tokio::test]
 async fn test_location_port_keeps_the_shared_key_account_of_its_portless_twin() {
-    let port_listener = WireListener::start();
-    let decoy = WireListener::start();
-    let token_listener = WireListener::start_with(local_token_response);
-    let port = port_listener.address().port();
-    let (storage, operator_cache) = storage_from_props(
-        AzureStorageScheme::Abfss,
-        &account_key_and_local_bearer_props(&token_listener),
-    );
-    let ported = location_with(&format!(":{port}"), "a.parquet");
-    let portless = location_with("", "b.parquet");
-    let empty_port = location_with(":", "c.parquet");
-    let locations = [ported.as_str(), portless.as_str(), empty_port.as_str()];
-    let forwarder = RequestForwarder::to_listeners(&decoy);
-    route_locations(&storage, &operator_cache, &forwarder, &locations);
+    for (scheme, service, suffix) in [
+        (AzureStorageScheme::Abfss, "dfs", "core.windows.net"),
+        (AzureStorageScheme::Abfs, "dfs", "core.usgovcloudapi.net"),
+        (AzureStorageScheme::Wasbs, "blob", "core.chinacloudapi.cn"),
+    ] {
+        let port_listener = WireListener::start();
+        let decoy = WireListener::start();
+        let token_listener = WireListener::start_with(local_token_response);
+        let port = port_listener.address().port();
+        let (storage, operator_cache) = storage_from_props(
+            scheme.clone(),
+            &account_key_and_local_bearer_props(&token_listener),
+        );
+        let location = |authority_suffix: &str, file: &str| {
+            format!("{scheme}://myfs@myaccount.{service}.{suffix}{authority_suffix}/{file}")
+        };
+        let ported = location(&format!(":{port}"), "a.parquet");
+        let portless = location("", "b.parquet");
+        let empty_port = location(":", "c.parquet");
+        let locations = [ported.as_str(), portless.as_str(), empty_port.as_str()];
+        let forwarder =
+            RequestForwarder::to_listeners_for(&format!("myaccount.dfs.{suffix}"), &decoy);
+        route_locations(&storage, &operator_cache, &forwarder, &locations);
 
-    stat_each(&storage, &locations).await;
+        stat_each(&storage, &locations).await;
 
-    assert_eq!(port_listener.request_lines(), [head_line(
-        "a.parquet",
-        None
-    )]);
-    assert_eq!(decoy.request_lines(), [
-        head_line("b.parquet", None),
-        head_line("c.parquet", None)
-    ]);
-    let heads = forwarder.request_heads();
-    assert_eq!(heads.len(), 3, "{heads:?}");
-    for head in &heads {
-        assert!(is_signed_with_shared_key(head), "{head}");
+        assert_eq!(
+            port_listener.request_lines(),
+            [head_line("a.parquet", None)],
+            "{ported:?}"
+        );
+        assert_eq!(
+            decoy.request_lines(),
+            [head_line("b.parquet", None), head_line("c.parquet", None)],
+            "{portless:?}"
+        );
+        let heads = forwarder.request_heads();
+        assert_eq!(heads.len(), 3, "{heads:?}");
+        for head in &heads {
+            assert!(is_signed_with_shared_key(head), "{ported:?}: {head}");
+        }
+        assert_eq!(
+            token_listener.request_lines(),
+            Vec::<String>::new(),
+            "{ported:?}"
+        );
     }
-    assert_eq!(token_listener.request_lines(), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -585,31 +646,59 @@ async fn test_location_port_on_an_unknown_suffix_infers_no_account_as_its_portle
     ]);
 }
 
-#[tokio::test]
-async fn test_location_port_leaves_a_configured_endpoint_to_its_own_account_inference() {
-    let token_listener = WireListener::start_with(local_token_response);
-    let props: HashMap<String, String> = account_key_and_local_bearer_props(&token_listener)
-        .into_iter()
-        .collect();
+const PROXY_ENDPOINT: &str = "https://storage-proxy.core.windows.net";
+
+fn configured_endpoint_storage(
+    config: AzdlsConfig,
+) -> (OpenDalStorage, OperatorCache<AzureStoragePath>) {
     let operator_cache = OperatorCache::default();
     let storage = OpenDalStorage::Azdls {
         configured_scheme: AzureStorageScheme::Abfss,
         config: Arc::new(AzdlsConfig {
-            endpoint: Some("https://storage-proxy.core.windows.net".to_string()),
-            ..azdls_config_parse(props).expect("azure properties parse")
+            endpoint: Some(PROXY_ENDPOINT.to_string()),
+            ..config
         }),
         sas_tokens_by_host: AzureSasTokens::default(),
         operator_cache: operator_cache.clone(),
     };
+    (storage, operator_cache)
+}
+
+#[tokio::test]
+async fn test_global_sas_token_with_a_configured_endpoint_still_reaches_a_location_with_a_port() {
+    let (storage, operator_cache) = configured_endpoint_storage(AzdlsConfig {
+        account_name: Some("myaccount".to_string()),
+        sas_token: Some("sv=2024-01-01&sig=global-token".to_string()),
+        ..Default::default()
+    });
     let ported = location_with(":8443", "a.parquet");
     let recorder = RequestForwarder::default();
     route_locations(&storage, &operator_cache, &recorder, &[ported.as_str()]);
 
     stat_each(&storage, &[ported.as_str()]).await;
 
-    assert_eq!(recorder.request_lines(), [
-        "HEAD https://storage-proxy.core.windows.net/myfs/a.parquet?action=getStatus HTTP/1.1"
-    ]);
+    assert_eq!(recorder.request_lines(), [format!(
+        "HEAD {PROXY_ENDPOINT}/myfs/a.parquet?action=getStatus&sv=2024-01-01&sig=global-token HTTP/1.1"
+    )]);
+}
+
+#[tokio::test]
+async fn test_location_port_leaves_a_configured_endpoint_to_its_own_account_inference() {
+    let token_listener = WireListener::start_with(local_token_response);
+    let props: HashMap<String, String> = account_key_and_local_bearer_props(&token_listener)
+        .into_iter()
+        .collect();
+    let (storage, operator_cache) =
+        configured_endpoint_storage(azdls_config_parse(props).expect("azure properties parse"));
+    let ported = location_with(":8443", "a.parquet");
+    let recorder = RequestForwarder::default();
+    route_locations(&storage, &operator_cache, &recorder, &[ported.as_str()]);
+
+    stat_each(&storage, &[ported.as_str()]).await;
+
+    assert_eq!(recorder.request_lines(), [format!(
+        "HEAD {PROXY_ENDPOINT}/myfs/a.parquet?action=getStatus HTTP/1.1"
+    )]);
     let head = &recorder.request_heads()[0];
     assert!(is_signed_with_local_bearer_token(head), "{head}");
     assert!(!is_signed_with_shared_key(head), "{head}");

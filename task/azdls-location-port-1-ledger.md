@@ -22,8 +22,9 @@
 **Ledger id:** `AZDLS-LOCATION-PORT-1-2026-11-30`
 **Branch:** `fix/azdls-location-port`, cut from `529b6c1bd`. That commit is the head of
 `fix/storage-dot-segment-escape` (PR #397), stacked on #396, #394 and #393. None is merged. Review the
-unit as `git diff 529b6c1bd..HEAD`. Round 1 is `699646ff1`. Round 2 (§11) is the commit after it: it
-replaces decision 11 by the coordinator's ruling.
+unit as `git diff 529b6c1bd..HEAD`. Round 1 is `699646ff1`. Round 2 (§11, `12e1ef56f`) replaces
+decision 11 by the coordinator's ruling. Round 3 (§12) is the commit after it: it corrects the Java
+port claims after the Critic's offline Java run, and adds tests the Critic asked for.
 **Matrix:** row R131 (FileIO), status unchanged (✅). Residue (e) of AZDLS-OPERATOR-CACHE-KEY-1 is fixed.
 **Files:**
 
@@ -32,8 +33,9 @@ replaces decision 11 by the coordinator's ruling.
 | `crates/storage/opendal/src/azdls.rs` | 966 → 775 | `AzureStoragePath.port`; `as_endpoint` adds the port; `split_raw_authority` and `raw_location_port`; two test literals get `port: None`; the endpoint and cache tests move out (below) |
 | `crates/storage/opendal/src/azdls/endpoint_tests.rs` | new → 254 | the 228 test lines that followed `test_azure_storage_path_endpoint` in `azdls.rs`, moved verbatim (4-space dedent, checked by script), plus header and imports |
 | `crates/storage/opendal/src/azdls/properties.rs` | 893 → 933 (round 1) → 926 | `host()` adds the port; the global-token pin needs no port; one advice branch; declares the test module; round 2 replaces the account-key rejection with `shared_key_account_name` |
-| `crates/storage/opendal/src/azdls/properties/location_port_tests.rs` | new → 529 (round 1) → 637 | the 12 tests of §5.3 (round 2 removes one and adds four) |
+| `crates/storage/opendal/src/azdls/properties/location_port_tests.rs` | new → 529 (round 1) → 637 (round 2) → 726 | the 15 tests of §5.3 (round 2 removes one and adds four; round 3 splits one and adds two) |
 | `docs/parity/GAP_MATRIX.md`, this ledger | | one dated R131 sentence; this record |
+| `task/azdls-sas-token-scope-1-ledger.md` | | round 3: one dated correction line under §8 "Corrected in round 2" |
 
 `lib.rs` is unchanged and stays at its 1862 ceiling. Every changed `.rs` file is under the default
 ceiling of 1000, and `azdls.rs` is not on the legacy list, so no ceiling changes. The move is the
@@ -102,6 +104,11 @@ the first `@` and the first `/`, `?` or `#`, port included, byte for byte: `:844
   `new URL(endpoint)`, then `BlobUrlParts.parse(url)`, then `endpoint = BuilderHelper.getEndpoint(parts)`.
   Offsets 104-121: a `MalformedURLException` becomes
   `IllegalArgumentException("The Azure Storage Datalake endpoint url is malformed.")`.
+- Offsets 9-24, before that parse: the builder hands its blob client the endpoint rewritten the other
+  way, `endpointToDesiredEndpoint(endpoint, "blob", "dfs")`, so `.dfs.` becomes `.blob.`. A bad port
+  first fails in `BlobContainerClientBuilder.endpoint` (offset 21). Round 3: the Critic's offline Java
+  run (§12.2) shows that throw for `:abc`: `IllegalArgumentException("The Azure Storage Blob endpoint
+  url is malformed.")`, caused by `MalformedURLException: Error at index 0 in: "abc"`.
 - `BlobUrlParts.parse(URL)` (blob 12.31.1), offsets 15-35: `ModelHelper.determineAuthorityIsIpStyle(
   url.getAuthority())` picks `parseIpUrl` or `parseNonIpUrl`.
 - `ModelHelper.determineAuthorityIsIpStyle(String)`, offsets 0-38: `new URL("http://" + authority)
@@ -121,7 +128,18 @@ the first `@` and the first `/`, `?` or `#`, port included, byte for byte: `:844
 The port is the text after the first `:` of the authority. When that text is not empty,
 `Integer.parseInt(text, 10)` reads it; when it is empty the port is -1. Only a port below -1 throws
 (`"Invalid port number :"`). So `:08443` is 8443, `:+443` is 443, `:-1` is -1 (no port), `:99999` is
-99999, and `:abc` throws `NumberFormatException`. How `java.net.URL` wraps that exception was not decoded.
+99999, and `:abc` throws `NumberFormatException`.
+
+**Corrected in round 3.** Before that, `java.net.URL(String)` trims every leading and trailing
+character at or below U+0020 from the whole spec. Java's endpoint is `"https://" + host`, so a
+whitespace or C0 control character right after the port digits is the last character of the spec, and
+`URL` drops it before the port is read. The Critic's offline Java run (§12.2) shows it: for
+`:8443` followed by a tab, LF, CR, space or U+0001, Java sends the request to port 8443, and looks up
+the SAS key with that character kept in the host text. Only a character between or before the digits
+reaches `parseInt`: `:84\t43` and `:84\n43` fail with `MalformedURLException: Error at index 2`, and
+`:\t8443` at index 0. The wrapping is now known: `URL` turns the `NumberFormatException` into a
+`MalformedURLException` with the same message, and the blob builder turns that into
+`IllegalArgumentException` (§2.4).
 
 ### 2.6 Java, per case
 
@@ -136,14 +154,23 @@ The port is the text after the first `:` of the authority. When that text is not
 | `<h>:08443` | `<h>:08443` | IP style, host text `<h>:08443`; port 8443 |
 | `<h>:+443` | `<h>:+443` | IP style; port 443 |
 | `<h>:-1` | `<h>:-1` | not IP style, `https://<h>`; port 443 |
-| `<h>:99999` | `<h>:99999` | IP style; the connection fails (port out of range) — not decoded past `URL` |
-| `<h>:abc` | not reached | `IllegalArgumentException` at client build (§2.4) |
+| `<h>:99999` | `<h>:99999` | IP style; the client builds and the request reaches the HTTP client with port 99999 (Critic run); no real connection can use it |
+| `<h>:8443` + tab, LF, CR, space or U+0001 | `<h>:8443` + that character | `URL` trims the character (§2.5); IP style; port 8443 (Critic run) |
+| `<h>:84\t43`, `<h>:84\n43`, `<h>:\t8443` | the raw text | `IllegalArgumentException` at client build (Critic run, §2.5) |
+| `<h>:abc` | `<h>:abc` (looked up before the endpoint) | `IllegalArgumentException` at client build, from the blob builder (§2.4) |
+| `<h>` + tab + `:8443` | the raw text | `IllegalArgumentException`: "Illegal character found in host: control char (code=9)" (Critic run) |
 | `[::1]:8443` | `[::1]:8443` | IP style, `https://[::1]:8443/` |
-| any of the four schemes | the same | the same: no class reads the scheme (AZDLS-HTTPS-ENDPOINT-1 §2.3); `wasb[s]` hosts become `.dfs.` |
+| any of the four schemes | the same | the same: no class reads the scheme (AZDLS-HTTPS-ENDPOINT-1 §2.3) |
 
 The IP-style account name `""` does not change the request path (§2.4, `RestProxyBase`). The shared key
 signs with its own configured account name. The Host header Java sends for an explicit port was not
 decoded.
+
+**Which host gets the request (round 3).** The Data Lake client uses the `.dfs.` endpoint and its blob
+client the `.blob.` endpoint (§2.4, offsets 0-24). Java's stat, `getProperties`, goes through the blob
+client. So for `abfss://myfs@myaccount.dfs.core.windows.net:8443/a.parquet` Java sends
+`HEAD https://myaccount.blob.core.windows.net:8443/myfs/a.parquet` (Critic run). The fork sends every
+request to the `.dfs.` host. Account, port and token are the same, so nothing leaks (§9).
 
 ## 3. Ruling decisions
 
@@ -167,11 +194,18 @@ unit 12. The decisions below apply that ruling to each case.
    portless key does not match it.
 6. **Leading zeros (`:08443`).** Kept in the key and the endpoint text. Connects to 8443. `:08443` and
    `:8443` are two cache keys, as they are two host strings in Java.
-7. **Fail closed.** `url` rejects `:abc`, `:-1`, `:+443`, `:65536` and `:99999` (Java accepts the last
-   four at parse time); these stay `DataInvalid` ("Failed to parse url"), as before. The reverse case is
-   new: `url` removes a tab, LF or CR inside the port, and Java's `Integer.parseInt` fails on it. The
-   fork now checks that the raw port text is ASCII digits only and fails `DataInvalid` ("Port has a
-   character that is not an ASCII digit") otherwise.
+7. **Fail closed** (corrected in round 3). The fork now checks that the raw port text is ASCII digits
+   only and fails `DataInvalid` ("Port has a character that is not an ASCII digit") otherwise. `url`
+   rejects some other shapes first ("Failed to parse url"), as before. Two groups:
+   - **Java fails too.** `:abc`; and a tab or line break between or before the digits (`:84\t43`,
+     `:84\n43`, `:\t8443`). `url` removes the tab or line break and reads 8443; Java's `parseInt`
+     fails (§2.5). The fork's digit check is new for these.
+   - **Java accepts; the fork fails closed (named divergence).** `:+443`, `:-1`, ports above 65535,
+     and a port followed by whitespace or a C0 control character (`:8443` plus a tab, LF, CR, space or
+     U+0001). Java trims that last character, connects to 8443 and keys the SAS token on the host text
+     with the character. For a tab, LF or CR, `url` also reads 8443, so Java and `url` agree on the
+     port, and only the fork's digit check refuses it. A space or U+0001 fails inside `url`. Round 1 said
+     Java fails on all of these; that was wrong for a trailing character.
 8. **IPv6 literal.** Unchanged: `[::1]` has no `.`, so `parse_azure_storage_endpoint` fails with
    "No account name" before the port is read. Java accepts it (§2.6). Recorded in §9.
 9. **Each scheme.** All four take the same port rules. The endpoint stays `https` and `.dfs.` for all
@@ -275,13 +309,16 @@ committed (scripts `unit13/tls-probe.sh`, `unit13/probe-test.rs`).
 |---|---|
 | `test_location_port_reaches_the_endpoint_and_the_sas_host_for_every_scheme` | for `abfss`, `abfs`, `wasbs`, `wasb` with `:8443`: request line exactly `HEAD https://myaccount.dfs.core.windows.net:8443/myfs/a.parquet?action=getStatus&sv=2024-01-01&sig=port-token HTTP/1.1`, from the `<account>.<dfs or blob>.core.windows.net:8443` key, not the portless key |
 | `test_location_port_text_is_kept_as_written` | portless, `:443`, `:08443` and `:` each get their own key and endpoint text (`:443` and `:08443` kept; `:` gives no port); 4 cache entries |
-| `test_location_port_that_java_and_the_url_crate_read_differently_is_data_invalid` | a tab or LF in the port fails (new); `:abc`, `:65536`, `:99999`, `:-1`, `:+443` and `[::1]:8443` stay `DataInvalid` |
+| `test_location_port_that_java_also_rejects_is_data_invalid` (round 3; was half of the round-1 `…_that_java_and_the_url_crate_read_differently_…`) | `:84\t43`, `:84\n43` and `:\t8443` fail the digit check (new); `:abc` stays `DataInvalid` in `url` |
+| `test_location_port_that_java_accepts_is_data_invalid_in_the_fork` (round 3; the other half) | named divergence, decision 7: `:8443` plus a tab, LF or CR fails the digit check (new); `:8443` plus a space or U+0001, `:+443`, `:-1`, `:65536`, `:99999` fail in `url`; `[::1]:8443` fails "No account name" |
+| `test_location_port_error_redacts_the_location` (round 3) | the digit-check message for `abfss://fs:pw-secret@…:84\t43/a?sig=sig-secret#frag-secret` holds none of the three secrets, in `{}` or `{:?}` |
 | `test_location_port_routes_the_request_to_that_port_with_its_sas_token` | wire: the port listener gets `sig=port-token`; the decoy gets the portless location with `sig=portless-token` |
 | `test_portless_sas_token_is_not_sent_to_a_location_with_a_port` | wire: the port listener gets no `sig`, and the head carries `Authorization: SharedKey myaccount:`; the decoy gets the portless token for the portless location |
 | `test_two_ports_on_one_host_get_two_operators` | two ports, two operators (`Arc::ptr_eq` both ways, 2 cache entries); each listener gets only its own requests; the decoy gets none |
 | `test_leading_zero_port_reaches_the_port_with_its_own_sas_token` | wire: `:0<port>` reaches `<port>` with the `:0<port>` key, `:<port>` with its own key; two cache entries |
 | `test_global_sas_token_never_goes_to_a_location_with_a_port` | `:8443`, `:443` and `:` fail `DataInvalid` with the port advice and no token text; the portless location still gets the global token |
-| `test_location_port_keeps_the_shared_key_account_of_its_portless_twin` (round 2) | wire: with `adls.account-key` and no `adls.account-name`, the `:<port>` location reaches the port listener, and its portless and `:` twins reach the decoy; all three heads carry `Authorization: SharedKey myaccount:`; the local token listener gets nothing |
+| `test_location_port_keeps_the_shared_key_account_of_its_portless_twin` (round 2; round 3 runs it for `abfss` on `core.windows.net`, `abfs` on `core.usgovcloudapi.net` and `wasbs` on `core.chinacloudapi.cn`) | wire: with `adls.account-key` and no `adls.account-name`, the `:<port>` location reaches the port listener, and its portless and `:` twins reach the decoy; all three heads carry `Authorization: SharedKey myaccount:`; the local token listener gets nothing |
+| `test_global_sas_token_with_a_configured_endpoint_still_reaches_a_location_with_a_port` (round 3) | decision 10, configured-endpoint half: with an endpoint in `AzdlsConfig` and the account pin, a `:8443` location sends the global token to the configured endpoint |
 | `test_location_port_on_an_unknown_suffix_infers_no_account_as_its_portless_twin` (round 2) | `myaccount.dfs.example.invalid:8443` and its portless twin both sign with the local bearer token, never the shared key; the token listener gets one token request per operator |
 | `test_location_port_leaves_a_configured_endpoint_to_its_own_account_inference` (round 2) | with an endpoint in `AzdlsConfig` (`https://storage-proxy.core.windows.net`, from which OpenDAL infers nothing) a `:8443` location signs with the local bearer token, not the shared key |
 | `test_location_port_never_replaces_a_configured_account_name` (round 2) | seam: `config_for_location` keeps a configured `adls.account-name` for a `:8443` location |
@@ -330,52 +367,56 @@ The first line of the first test is the old defect in one request: the `:8443` l
 the portless token. The `DataInvalid` test is red on old because of its tab row only. Its rows
 `:abc`, `:65536`, `:99999`, `:-1`, `:+443` and `[::1]:8443` are green on old: they pin the
 fail-closed decision (decision 7), and no mutant in this tree can kill them, because the `url` crate
-rejects them (§6).
+rejects them (§6). Round 3 splits this test in two (§12); its round-1 row `:8443\n` was wrongly listed
+as a shape Java rejects.
 
 ### 5.4 Green on the fix
 
-`cargo test -p iceberg-storage-opendal --all-features --lib`: **189 passed** after round 2 (177 + 12).
-Round 1 gave 186 (177 + 9).
+`cargo test -p iceberg-storage-opendal --all-features --lib`: **192 passed** after round 3 (177 + 15).
+Round 1 gave 186 (177 + 9); round 2 gave 189.
 
 ## 6. Mutants
 
 The scratch harness applies one mutant at a time (`unit13/scripts/mutate.py` in round 1,
-`unit13/r2/mutate_r2.py` in round 2):
+`unit13/r2/mutate_r2.py` in round 2, `unit13/r3/mutate_r3.py` in round 3):
 
 - Each mutant is an exact text anchor. The harness hard-fails when the anchor does not occur exactly
   once.
 - It runs the suite, then writes the original text back (a plain write, so a new mtime), and checks the
   file's md5 against the pre-run value. It hard-fails when a run prints no `Compiling
   iceberg-storage-opendal` line.
-- After the last mutant it runs the suite once more. Round 2 also prints each run's wall time.
+- After the last mutant it runs the suite once more. Rounds 2 and 3 also print each run's wall time.
 
-The table is round 2, on the round-2 code. Every run printed
-`Compiling iceberg-storage-opendal v0.9.1 (…/iceberg-rust-ws/crates/storage/opendal)` and took 10 s of
-wall time, compile included. The final restore run printed the same line, took 10 s and gave **189
-passed**. `azdls.rs`, `properties.rs`, `lib.rs` and the test file matched their pre-run md5 after all
-runs. All cargo calls had `CARGO_NET_OFFLINE=true`.
+The table is round 3, on the round-3 code: every earlier mutant again, plus the Critic's C3, C7 and
+C11. Every run printed `Compiling iceberg-storage-opendal v0.9.1 (…/iceberg-rust-ws/crates/storage/opendal)`
+and took 10 to 12 s of wall time, compile included. The final restore run printed the same line and
+gave **192 passed**. `azdls.rs`, `properties.rs`, `lib.rs` and the test file matched their pre-run md5
+after all runs. All cargo calls had `CARGO_NET_OFFLINE=true`.
 
-Population: the full `cargo test -p iceberg-storage-opendal --all-features --lib` suite, **189**. Short
+Population: the full `cargo test -p iceberg-storage-opendal --all-features --lib` suite, **192**. Short
 names drop the module prefix and the `test_` prefix.
 
 | Mutant | Result | Red tests |
 |---|---|---|
-| M1 the port dropped from the endpoint (`as_endpoint` filters `endpoint_port()` to `None`) | 8 red out of 189 | `leading_zero_port_reaches_the_port…`, `location_port_keeps_the_shared_key_account…`, `location_port_on_an_unknown_suffix…`, `location_port_reaches_the_endpoint_and_the_sas_host…`, `location_port_routes_the_request…`, `location_port_text_is_kept_as_written`, `portless_sas_token_is_not_sent…`, `two_ports_on_one_host…` |
-| M2 the port dropped from the SAS host (`host()` filters `port` to `None`) | 6 red out of 189 | `global_sas_token_never_goes…`, `leading_zero_port…`, `location_port_reaches_the_endpoint…`, `location_port_routes_the_request…`, `location_port_text_is_kept_as_written`, `portless_sas_token_is_not_sent…` |
-| M3 the port dropped from the cache key (key `AzureStoragePath { port: None, ..path }`, build unchanged) | 7 red out of 189 | `leading_zero_port…`, `location_port_keeps_the_shared_key_account…`, `location_port_on_an_unknown_suffix…`, `location_port_routes_the_request…`, `location_port_text_is_kept_as_written`, `portless_sas_token_is_not_sent…`, `two_ports_on_one_host…` |
-| M4 the default port normalised away (`"443"` becomes no port) | 2 red out of 189 | `global_sas_token_never_goes…`, `location_port_text_is_kept_as_written` |
-| M4b leading zeros normalised away (the text re-rendered as an integer) | 2 red out of 189 | `leading_zero_port…`, `location_port_text_is_kept_as_written` |
-| M4c the empty port normalised away (`""` becomes no port) | 2 red out of 189 | `global_sas_token_never_goes…`, `location_port_text_is_kept_as_written` |
-| M5 the wrong scheme for the endpoint (with a port, `as_endpoint` uses `as_http_scheme()`) | 1 red out of 189 | `location_port_reaches_the_endpoint_and_the_sas_host…` (its `abfs` row) |
-| M6 the global-token pin ignores the port | 1 red out of 189 | `global_sas_token_never_goes…` |
-| M8 the port digit check removed | 1 red out of 189 | `location_port_that_java_and_the_url_crate_read_differently…` |
-| M10 the endpoint keeps an empty port as `:` | 2 red out of 189 | `location_port_keeps_the_shared_key_account…`, `location_port_text_is_kept_as_written` |
-| M12 the port advice branch removed | 1 red out of 189 | `global_sas_token_never_goes…` |
-| R1 refactor check: `split_raw_authority` ends the authority at 0 | 2 red out of 189 | `test_azdls_filesystem_root_resolves_to_empty_path`, `test_azdls_relative_path_filesystem_root_with_trailing_slash` (both older) |
-| N1 the port-lost account inference removed (`if false`) | 1 red out of 189 | `location_port_keeps_the_shared_key_account…` |
-| N2 the inference applied to unknown suffixes (suffix check removed) | 1 red out of 189 | `location_port_on_an_unknown_suffix…` |
-| N3 the inference overrides a configured `adls.account-name` (account check removed) | 1 red out of 189 | `location_port_never_replaces_a_configured_account_name` (seam; equivalent on production paths, §9) |
-| N4 the inference applied with a configured endpoint (endpoint check removed) | 1 red out of 189 | `location_port_leaves_a_configured_endpoint…` |
+| M1 the port dropped from the endpoint (`as_endpoint` filters `endpoint_port()` to `None`) | 8 red out of 192 | `leading_zero_port_reaches_the_port…`, `location_port_keeps_the_shared_key_account…`, `location_port_on_an_unknown_suffix…`, `location_port_reaches_the_endpoint_and_the_sas_host…`, `location_port_routes_the_request…`, `location_port_text_is_kept_as_written`, `portless_sas_token_is_not_sent…`, `two_ports_on_one_host…` |
+| M2 the port dropped from the SAS host (`host()` filters `port` to `None`) | 6 red out of 192 | `global_sas_token_never_goes…`, `leading_zero_port…`, `location_port_reaches_the_endpoint…`, `location_port_routes_the_request…`, `location_port_text_is_kept_as_written`, `portless_sas_token_is_not_sent…` |
+| M3 the port dropped from the cache key (key `AzureStoragePath { port: None, ..path }`, build unchanged) | 7 red out of 192 | `leading_zero_port…`, `location_port_keeps_the_shared_key_account…`, `location_port_on_an_unknown_suffix…`, `location_port_routes_the_request…`, `location_port_text_is_kept_as_written`, `portless_sas_token_is_not_sent…`, `two_ports_on_one_host…` |
+| M4 the default port normalised away (`"443"` becomes no port) | 2 red out of 192 | `global_sas_token_never_goes…`, `location_port_text_is_kept_as_written` |
+| M4b leading zeros normalised away (the text re-rendered as an integer) | 2 red out of 192 | `leading_zero_port…`, `location_port_text_is_kept_as_written` |
+| M4c the empty port normalised away (`""` becomes no port) | 2 red out of 192 | `global_sas_token_never_goes…`, `location_port_text_is_kept_as_written` |
+| M5 the wrong scheme for the endpoint (with a port, `as_endpoint` uses `as_http_scheme()`) | 1 red out of 192 | `location_port_reaches_the_endpoint_and_the_sas_host…` (its `abfs` row) |
+| M6 the global-token pin ignores the port | 1 red out of 192 | `global_sas_token_never_goes…` |
+| M8 the port digit check removed | 3 red out of 192 | `location_port_error_redacts_the_location`, `location_port_that_java_accepts_is_data_invalid_in_the_fork`, `location_port_that_java_also_rejects_is_data_invalid` |
+| M10 the endpoint keeps an empty port as `:` | 2 red out of 192 | `location_port_keeps_the_shared_key_account…`, `location_port_text_is_kept_as_written` |
+| M12 the port advice branch removed | 1 red out of 192 | `global_sas_token_never_goes…` |
+| R1 refactor check: `split_raw_authority` ends the authority at 0 | 2 red out of 192 | `test_azdls_filesystem_root_resolves_to_empty_path`, `test_azdls_relative_path_filesystem_root_with_trailing_slash` (both older) |
+| N1 the port-lost account inference removed (`if false`) | 1 red out of 192 | `location_port_keeps_the_shared_key_account…` |
+| N2 the inference applied to unknown suffixes (suffix check removed) | 1 red out of 192 | `location_port_on_an_unknown_suffix…` |
+| N3 the inference overrides a configured `adls.account-name` (account check removed) | 1 red out of 192 | `location_port_never_replaces_a_configured_account_name` (seam; equivalent on production paths, §9) |
+| N4 the inference applied with a configured endpoint (endpoint check removed) | 1 red out of 192 | `location_port_leaves_a_configured_endpoint…` |
+| C3 (Critic) a configured endpoint no longer exempts a ported location from the port pin | 1 red out of 192 (Critic: 0 of 189 in round 2) | `global_sas_token_with_a_configured_endpoint_still_reaches…` |
+| C7 (Critic) the suffix list loses `core.usgovcloudapi.net` and `core.chinacloudapi.cn` (`.invalid` added) | 1 red out of 192 (Critic: 0 of 189) | `location_port_keeps_the_shared_key_account…` (its `abfs` usgov row) |
+| C11 (Critic) the port error prints `location` in place of `redacted_location(location)` | 1 red out of 192 (Critic: 0 of 189) | `location_port_error_redacts_the_location` |
 
 M1, M2 and M3 are the defect itself, split by where the port is lost. Each is caught on the wire, not
 only in the recorder.
@@ -397,13 +438,13 @@ parses ports leniently, and are not counted as coverage of this unit's code.
 ## 7. Gates
 
 One `&&` chain, each step unpiped, run on the staged tree (`unit13/scripts/gates.sh` in round 1,
-`unit13/r2/gates.sh` in round 2). The table is round 2; round 1 also passed every gate, with 186 and 111
-tests.
+`unit13/r2/gates.sh` in round 2, `unit13/r3/gates.sh` in round 3). The table is round 3; rounds 1 and 2
+also passed every gate, with 186 and 111, then 189 and 114 tests.
 
 | Gate | Exit |
 |---|---|
-| `cargo test -p iceberg-storage-opendal --all-features --lib` | 0 (189 passed) |
-| `cargo test -p iceberg-storage-opendal --no-default-features --features opendal-azdls --lib` | 0 (114 passed; 1 warning, in an untouched file: `utils.rs` `is_truthy` unused) |
+| `cargo test -p iceberg-storage-opendal --all-features --lib` | 0 (192 passed) |
+| `cargo test -p iceberg-storage-opendal --no-default-features --features opendal-azdls --lib` | 0 (117 passed; 1 warning, in an untouched file: `utils.rs` `is_truthy` unused) |
 | `make check` (fmt, clippy `--all-targets --all-features --workspace -D warnings`, taplo, machete, agent-artifact, matrix-anchor, comment-block, file-size, lock-align script tests) | 0 |
 | `make check-matrix-anchors` | 0 (88 rows anchored) |
 | `typos` | 0 |
@@ -416,8 +457,8 @@ tests.
 with `--disable-fetch` on the local advisory database, because the unit allows no network but Maven
 Central. All cargo commands ran with `CARGO_NET_OFFLINE=true`, `taskset -c 16-31`, `-j8` (or
 `CARGO_BUILD_JOBS=8`), `CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never`, and a scratch `CARGO_TARGET_DIR`
-(`unit13/tgt-ws` and `unit13/r2/tgt-ws` for the worktree, `unit13/tgt-old` and `unit13/r2/tgt-old` for
-the old trees). After this section was written,
+(`unit13/tgt-ws`, `unit13/r2/tgt-ws` and `unit13/r3/tgt-ws` for the worktree, `unit13/tgt-old` and
+`unit13/r2/tgt-old` for the old trees). After this section was written,
 `typos`, `make check-matrix-anchors`, `make check-agent-artifacts`, `make check-comment-blocks` and
 `git diff --check 529b6c1bd` ran again, in the commit's own `&&` chain.
 
@@ -443,16 +484,30 @@ No public API changes. `AzureStoragePath` is `pub(crate)`.
   no configured endpoint). Round 1 (`699646ff1`) rejected this case; round 2 removes the rejection.
 - **Cache.** Locations that differ only by port, or only by how the port is written, get separate
   operators.
-- **A tab, LF or CR inside the port** now fails `DataInvalid`. Before, `url` removed it and the port
-  was dropped.
+- **A tab, LF or CR in the port text** now fails `DataInvalid`, also right after the digits. Before,
+  `url` removed it and the port was dropped. Java fails such a character between or before the digits,
+  and accepts one after them (§9).
 - **Error precedence.** A location with a non-exact scheme now reports the scheme before an account
   mismatch (§3).
 
 ## 9. Found, not fixed
 
-- **(R131) Ports Java accepts and `url` rejects.** `:+443`, `:-1` and ports above 65535 fail
-  `DataInvalid` in the fork. Java reads `+443` as 443, `-1` as no port, and fails `99999` only when it
-  connects (§2.5, §2.6). Fail-closed by the ruling.
+- **(R131) Ports Java accepts and the fork rejects.** `:+443`, `:-1`, ports above 65535, and a port
+  followed by whitespace or a C0 control character (`:8443` plus a tab, LF, CR, space or U+0001) fail
+  `DataInvalid` in the fork. Java reads `+443` as 443 and `-1` as no port, builds a client for `99999`
+  that cannot connect, and trims a trailing whitespace or control character, connects to 8443, and keys
+  the SAS token on the host text with that character (§2.5, §2.6, round-3 correction). Fail-closed by
+  the ruling (decision 7). For the trailing tab, LF and CR, `url` and Java agree on 8443; only the fork's
+  digit check refuses them.
+- **(R131) A tab before the port's `:` (residue (b)).** `abfss://myfs@myaccount.dfs.core.windows.net\t:8443/a`
+  resolves in the fork: `url` removes the tab, the endpoint gets `:8443` and the SAS key is
+  `myaccount.dfs.core.windows.net:8443`. Java fails it ("Illegal character found in host: control char
+  (code=9)", Critic run). This is residue (b) of AZDLS-RELATIVE-PATH-1, still deferred; it now also
+  decides the port key.
+- **(R131) Java's stat goes to the `.blob.` host (outside this diff).** Java's `getProperties` uses the
+  blob client, whose endpoint the builder rewrites to `.blob.` (§2.4, offsets 9-24; §2.6). The fork
+  sends every request to `.dfs.`. The account, the port and the token are the same either way, so
+  nothing leaks. The AZDLS-SAS-TOKEN-SCOPE-1 ledger §8 now carries a dated correction line.
 - **(R131) IPv6 literals.** `abfss://fs@[::1]:8443/a` fails "No account name" in the fork. Java builds
   an IP-style client for it. Older than this unit.
 - **(R131) Several `@`.** Unchanged: Java's host is the text after the first `@`, the fork's after the
@@ -469,7 +524,16 @@ No public API changes. `AzureStoragePath` is `pub(crate)`.
   `test_location_port_never_replaces_a_configured_account_name` kills it.
 - **The suffix list copies OpenDAL's.** If OpenDAL adds a suffix, a portless location on it infers an
   account and its ported twin does not, until `ACCOUNT_INFERENCE_ENDPOINT_SUFFIXES` follows.
-
+- **Advice order is not pinned (Critic S4-7).** For a sovereign-cloud location with a port, the port
+  advice comes first. Swapping it with the suffix advice (Critic mutant C12) leaves 0 red: no test has
+  both a port and a non-public suffix with the global token. Both texts are true for that location.
+- **reqsign's token client reads proxy variables (Critic S4-8).** reqsign builds its client-secret
+  request with `reqwest::Client::new()`, which honours `HTTP_PROXY` and `HTTPS_PROXY`. In a proxied
+  environment the tests' dummy token request to `127.0.0.1` could go to the proxy, and carry the dummy
+  client secret. No proxy is set in this shell or in CI.
+- **The first `@` instead of the last (Critic S4-9).** Critic mutant C8 takes the port from the text
+  after the first `@`. It survives: it can only turn an accepted location into `DataInvalid`, never move
+  a request, because `url` has already split the authority at the last `@`. Near-equivalent.
 ## 10. Open for the Critic
 
 - Decision 11 (round 2) sets the account only for a non-empty port. For an empty port the portless
@@ -478,7 +542,9 @@ No public API changes. `AzureStoragePath` is `pub(crate)`.
 - Decision 10 refuses the global token for `:443`, which is the same origin as the portless host. It
   follows Java's exact-string key, not the destination.
 - The wire tests strip TLS in the forwarder; TLS on a non-443 port is shown only by the scratch probe
-  (§5.2).
+  (§5.2) and the Critic's two-server probe. The Critic accepted this (S4-6).
+- Decision 7 refuses shapes Java accepts (§9). The ruling keeps that fail-closed; a later unit could
+  trim a trailing whitespace or control character as Java's `URL` does.
 
 ## 11. Round 2: the coordinator's ruling on decision 11
 
@@ -541,3 +607,52 @@ design: round 1 exempted both cases from its rejection and passed the config thr
 mutants N4 and N3 (§6).
 
 Green on the fix: **189 passed** (186 − 1 + 4).
+
+## 12. Round 3: the Critic's review of `529b6c1bd..12e1ef56f`
+
+### 12.1 Outcome
+
+The independent Critic returned NOT CONVERGED on one ledger claim (S2-1); it found the code sound. It
+reproduced 9 red of 186 (round 1) and 2 red of 189 (round 2), matched 14 of the mutants, saw every test
+connect only to `127.0.0.1` under `strace`, and confirmed the port on both trees with two
+`openssl s_server` probes. Its evidence is in scratch `u13critic/`. No production code changes in round
+3; the code stays fail-closed.
+
+### 12.2 S2-1: the Java port claim (ledger and R131)
+
+The Critic ran Java offline: iceberg-azure 1.10.0 with its runtime dependencies, a recording HTTP
+client, no network (`u13critic/logs/java-port-probe.txt`). For `:8443` followed by a tab, LF, CR, space or
+U+0001, Java sent `HEAD https://myaccount.blob.core.windows.net:8443/myfs/a.parquet?sv=2024-01-01&sig=hostkey`,
+with the SAS key looked up on the host text that keeps the character. Round 1's decision 7 said Java
+fails a tab or line break in the port; that holds only between or before the digits (`:84\t43` and
+`:84\n43` fail at index 2, `:\t8443` at index 0).
+
+Changes: §2.4 (the blob builder's rewrite and its first throw, which also answers S4-4), §2.5 (the
+`URL` trim), §2.6 (new rows and the `.blob.` stat), decision 7 (two groups), §9 (the divergence now
+includes a trailing whitespace or C0 control character), and R131. The round-1 test
+`test_location_port_that_java_and_the_url_crate_read_differently_is_data_invalid` is split:
+`…_that_java_also_rejects_…` holds the shapes Java fails too, and `…_that_java_accepts_…_in_the_fork`
+holds the named divergence, `:8443\n` included. New rows: `:84\n43`, `:\t8443`, `:8443\t`, `:8443\r`,
+`:8443 ` and `:8443\u{1}`.
+
+### 12.3 Tests for the Critic's surviving mutants
+
+| Critic item | Mutant | Test | Result (population 192) |
+|---|---|---|---|
+| S3-1 | C11: the port error prints the raw location | new `test_location_port_error_redacts_the_location` | 1 red out of 192 |
+| S4-1 | C3: a configured endpoint no longer exempts a ported location from the port pin | new `test_global_sas_token_with_a_configured_endpoint_still_reaches_a_location_with_a_port` | 1 red out of 192 |
+| S4-2 | C7: the suffix list loses the usgov and china entries | `test_location_port_keeps_the_shared_key_account_of_its_portless_twin`, now over three suffixes with a `wasbs` row | 1 red out of 192 |
+
+C11's failure shows the leak it guards: `pw-secret in DataInvalid => AzureStoragePath: Port has a
+character that is not an ASCII digit: abfss://fs:pw-secret@…`. The twin test's new rows also start a
+local token listener each, so C7 ends at the local bearer token, not at IMDS (10-12 s per run).
+
+### 12.4 Records (no code)
+
+- S4-3, S4-7, S4-8, S4-9 and the `.blob.` stat are in §9.
+- S4-5: R131 now says the global token is refused for a location with a port only when no endpoint is
+  configured.
+- The AZDLS-SAS-TOKEN-SCOPE-1 ledger §8 carries a dated line: its "Corrected in round 2" note is
+  incomplete, because Java's stat goes to the `.blob.` host.
+- S4-6 (accepted, no change): TLS on a non-443 port stays shown by the scratch probes only; a committed
+  TLS test would need a dev-dependency.
