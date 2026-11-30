@@ -20,9 +20,11 @@
 # Ledger — AZDLS-OPERATOR-CACHE-KEY-1: the Azure operator cache key is the whole parsed location
 
 **Ledger id:** `AZDLS-OPERATOR-CACHE-KEY-1-2026-11-29`
-**Branch:** `fix/azdls-operator-cache-key`, cut from `7f85b1abda10d176e19b7f40cb65c568f7be26ba` (`fix/azdls-relative-path`, PR #390).
-It is stacked on #390, because both units change `azdls.rs`.
-**Matrix:** row R131 (FileIO), status unchanged (✅); dated line and two found-not-fixed items added.
+**Branch:** `fix/azdls-operator-cache-key`, based on `origin/main` `16e88d67f`, where #390
+(AZDLS-RELATIVE-PATH-1) is merged. The unit was first cut from `7f85b1abda10d176e19b7f40cb65c568f7be26ba`, the #390 branch tip.
+`crates/storage/opendal` is byte-identical at the two commits (`git diff 7f85b1abda10d176e19b7f40cb65c568f7be26ba 16e88d67f --
+crates/storage/opendal` is empty), so the proof and mutant runs on `7f85b1abda10d176e19b7f40cb65c568f7be26ba` hold for the new base.
+**Matrix:** row R131 (FileIO), status unchanged (✅); dated line and three found-not-fixed items added.
 **Files:** `crates/storage/opendal/src/azdls.rs`, `crates/storage/opendal/src/lib.rs`,
 `scripts/check_rust_file_size.py` (the `lib.rs` ceiling goes down from 1939 to 1934, as the
 checker requires when a file shrinks), `docs/parity/GAP_MATRIX.md`, this ledger. No `Cargo.toml`,
@@ -50,7 +52,8 @@ Production I/O reaches this through every `Storage` method in `storage_impl.rs`,
 
 ### 1.1 Proof on the unfixed code
 
-The tests in §4 ran against the production code of `7f85b1abda10d176e19b7f40cb65c568f7be26ba`. They call
+The tests in §4 ran against the production code of `7f85b1abda10d176e19b7f40cb65c568f7be26ba`, which has the same
+`crates/storage/opendal` content as `16e88d67f`. They call
 `OpenDalStorage::create_operator`, the production entry. The endpoint comes from the operator's
 `Debug` text: OpenDAL 0.55.0 `AzdlsCore`'s `Debug` prints `endpoint`
 (`services/azdls/core.rs`, `impl Debug for AzdlsCore`), and every layer `Debug` prints its inner
@@ -210,10 +213,11 @@ All new tests are in `azdls.rs` `mod tests`. Each builds an `OpenDalStorage::Azd
 configured endpoint and calls `create_operator`, the production entry. The cache is shared with
 the test through `OperatorCache::clone`, so the test reads the entry count.
 
-| Test | Risk pinned | On `7f85b1abda10d176e19b7f40cb65c568f7be26ba` |
+| Test | Risk pinned | On the unfixed code (`16e88d67f` crate content) |
 |---|---|---|
 | `test_azdls_operator_cache_separates_accounts_in_same_filesystem` | accounts A and B, same filesystem, no configured account | **red**: B gets `https://accounta.dfs.core.windows.net` |
 | `test_azdls_operator_cache_separates_endpoint_suffixes_for_one_account` | one configured account, public cloud then `core.chinacloudapi.cn` | **red**: China location gets `https://myaccount.dfs.core.windows.net` |
+| `test_azdls_operator_cache_separates_endpoint_suffixes_without_configured_account` (round 2, Critic S4-1) | no configured account, public cloud then `core.chinacloudapi.cn` | not run on the unfixed tree; red under M5r2, the old filesystem-only key (§4.1) |
 | `test_azdls_operator_cache_never_serves_a_location_with_another_scheme` | `abfs` location on an `abfss` storage after an `abfss` hit | green by design: the scheme check rejects it, cache stays at 1 entry |
 | `test_azdls_operator_cache_reuses_operator_for_same_location_tuple` | repeat locations in one tuple (different paths, `?`/`#`, the filesystem root) hit one operator | green by design: the old key over-shared, it did not under-share |
 
@@ -231,8 +235,8 @@ and endpoint) is unchanged and still green.
 
 ### Red-on-old and green
 
-- New tests on `7f85b1abda10d176e19b7f40cb65c568f7be26ba` production code: **2 red out of 77** (§1.1).
-- Fixed code: **77 passed**, 0 failed.
+- Round-1 tests on `7f85b1abda10d176e19b7f40cb65c568f7be26ba` production code: **2 red out of 77** (§1.1).
+- Fixed code: **77 passed** in round 1, **78 passed** in round 2 (one test added).
 - Fixed code, `--no-default-features --features opendal-azdls`: 34 passed.
 
 ### Mutants
@@ -255,6 +259,24 @@ M4 survives because the scheme in a resolved path always equals the storage's co
 and the cache belongs to that one storage. The field is in the key by derive, at no cost. No test
 can make two paths in one cache differ only in scheme, so this assertion is not load-bearing and
 is recorded as such.
+
+### 4.1 Round 2: Critic follow-ups
+
+Population: the full `iceberg-storage-opendal --all-features --lib` suite, **78** (baseline run
+this round: 78 passed). Same hard-fail harness; after each run the file was restored and `cmp`
+passed.
+
+**S4-1.** The Critic's mutant C11 drops `endpoint_suffix` from the key only when
+`config.account_name` is `None`. It survived round 1 (77/77), because the round-1 suffix test
+configures an account. `…separates_endpoint_suffixes_without_configured_account` closes that gap.
+
+| Mutant | Result | Killed by |
+|---|---|---|
+| C11 `if config.account_name.is_none() { AzureStoragePath { endpoint_suffix: String::new(), ..self.path.clone() } } else { self.path.clone() }` | 1 red out of 78 | `…separates_endpoint_suffixes_without_configured_account` (`left: "https://myaccount.dfs.core.windows.net"`, `right: "https://myaccount.dfs.core.chinacloudapi.cn"`) |
+| M5r2 the old filesystem-only key | 3 red out of 78 | both round-1 `separates_*` tests and the new test |
+| C4r2 the Azure factory arm uses `OperatorCache::default()` in place of `operator_cache_from_config(config)` | **0 red out of 78 (survived)** | none; see §6 |
+
+Without C11 the suite is 78 passed.
 
 ## 5. Symmetry sweep: the other backends
 
@@ -280,7 +302,23 @@ These come from the §2 decode. They are not cache-key defects.
   for the owner to schedule.
 - **(d) Per-host credentials and endpoints.** Java reads `adls.sas-token.<host>` and
   `adls.connection-string.<host>` and applies them by host (§2.3). The fork reads only global keys
-  (`adls.sas-token`, `adls.account-name`, …). Not examined further in this unit.
+  (`adls.sas-token`, `adls.account-name`, …). **Security effect:** the fork puts its one global
+  `adls.sas-token` on every operator. When no endpoint is configured, that operator's endpoint is the
+  location's account and suffix. So the fork sends the token to any endpoint suffix a location
+  names, and to any account when no account is configured. Java 1.10.0 sends a SAS token only to a
+  host that has a matching `adls.sas-token.<host>` key (offsets 17-44); other hosts fall through to
+  the next credential. Java's shared-key and `adls.token` credentials are not per host (offsets
+  51-127). Not examined further in this unit.
+- **(e) The port is dropped.** `parse_azure_storage_endpoint` reads `url.host_str()`, which has no
+  port. For `abfss://myfs@myaccount.dfs.core.windows.net:8443/a` the fork endpoint is
+  `https://myaccount.dfs.core.windows.net` (round-2 probe through `create_operator`, test removed
+  after the run). Java `ADLSLocation.host` is everything after `@`, port included (§2.2), so Java's
+  endpoint is `https://myaccount.dfs.core.windows.net:8443`. This predates this unit. It is not a
+  cache-key defect: the build does not read the port, so the key holds everything the build reads.
+- **Azure factory list-stat knob not pinned (Critic S4-2).** `OpenDalStorageFactory::build` gives the
+  Azure arm `operator_cache_from_config(config)`, which carries `client.list-stat-concurrency`. No
+  test pins it for Azure: C4r2 (§4.1) survives 78/78. The gap predates this unit, because the old
+  shared `operator_cache` binding was not pinned for Azure either. Not fixed here.
 - **Also seen, not examined.** For `wasb[s]` the fork endpoint host is `<account>.dfs.<suffix>`,
   where Java passes the location host (`<account>.blob.<suffix>`) to the Data Lake builder. This unit
   makes no claim about what the Azure SDK sends for a `blob` endpoint.
@@ -289,11 +327,15 @@ These come from the §2 decode. They are not cache-key defects.
 
 | Gate | Exit |
 |---|---|
-| `cargo test -p iceberg-storage-opendal --all-features --lib` | 0 (77 passed) |
+| `cargo test -p iceberg-storage-opendal --all-features --lib` | 0 (77 passed round 1; 78 passed round 2) |
 | `make check` (fmt, clippy `-D warnings`, taplo, machete, agent-artifact, matrix-anchor, comment-block, file-size) | 0 |
 | `cargo check --workspace --no-default-features` | 0 |
 | `typos` | 0 |
 | `make check-matrix-anchors` | 0 |
+
+Round 2, on `16e88d67f` plus this branch: the test gate, `make check`, `typos` and
+`make check-matrix-anchors` each exit 0. `cargo check --workspace --no-default-features` was not
+re-run, because round 2 changes only a test and Markdown.
 
 Every cargo command ran under `taskset -c 16-31` with `CARGO_BUILD_JOBS=8` and
 `CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never`, in the worktree's own `target/`.

@@ -927,6 +927,31 @@ mod tests {
     }
 
     #[test]
+    fn test_azdls_operator_cache_separates_endpoint_suffixes_without_configured_account() {
+        let (storage, operator_cache) = path_endpoint_storage(None);
+
+        let (operator_public, endpoint_public) = operator_and_endpoint(
+            &storage,
+            "abfss://myfs@myaccount.dfs.core.windows.net/a.parquet",
+        );
+        let (operator_china, endpoint_china) = operator_and_endpoint(
+            &storage,
+            "abfss://myfs@myaccount.dfs.core.chinacloudapi.cn/b.parquet",
+        );
+
+        assert_eq!(endpoint_public, "https://myaccount.dfs.core.windows.net");
+        assert_eq!(
+            endpoint_china,
+            "https://myaccount.dfs.core.chinacloudapi.cn"
+        );
+        assert!(!Arc::ptr_eq(
+            operator_public.inner(),
+            operator_china.inner()
+        ));
+        assert_eq!(cached_operator_count(&operator_cache), 2);
+    }
+
+    #[test]
     fn test_azdls_operator_cache_never_serves_a_location_with_another_scheme() {
         let (storage, operator_cache) = path_endpoint_storage(None);
         operator_and_endpoint(
