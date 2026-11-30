@@ -1,0 +1,758 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::{Debug, Formatter};
+
+use iceberg::io::{
+    ADLS_ACCOUNT_KEY, ADLS_ACCOUNT_NAME, ADLS_AUTHORITY_HOST, ADLS_CLIENT_ID, ADLS_CLIENT_SECRET,
+    ADLS_CONNECTION_STRING, ADLS_SAS_TOKEN, ADLS_TENANT_ID, REDACTED_PROP_VALUE, StorageConfig,
+};
+use iceberg::{Error, ErrorKind, Result};
+use opendal::services::AzdlsConfig;
+use serde::{Deserialize, Serialize};
+
+use super::{AzureStoragePath, AzureStorageScheme};
+use crate::{OpenDalStorage, operator_cache_from_config};
+
+const ADLS_SAS_TOKEN_HOST_PREFIX: &str = "adls.sas-token.";
+
+const PUBLIC_CLOUD_ENDPOINT_SUFFIX: &str = "core.windows.net";
+
+/// Parses adls.* prefixed configuration properties.
+pub(crate) fn azdls_config_parse(mut properties: HashMap<String, String>) -> Result<AzdlsConfig> {
+    let mut config = AzdlsConfig::default();
+
+    if let Some(_conn_str) = properties.remove(ADLS_CONNECTION_STRING) {
+        return Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            "Azdls: connection string currently not supported",
+        ));
+    }
+
+    if let Some(account_name) = properties.remove(ADLS_ACCOUNT_NAME) {
+        config.account_name = Some(account_name);
+    }
+
+    if let Some(account_key) = properties.remove(ADLS_ACCOUNT_KEY) {
+        config.account_key = Some(account_key);
+    }
+
+    if let Some(sas_token) = properties.remove(ADLS_SAS_TOKEN) {
+        config.sas_token = Some(sas_token);
+    }
+
+    if let Some(tenant_id) = properties.remove(ADLS_TENANT_ID) {
+        config.tenant_id = Some(tenant_id);
+    }
+
+    if let Some(client_id) = properties.remove(ADLS_CLIENT_ID) {
+        config.client_id = Some(client_id);
+    }
+
+    if let Some(client_secret) = properties.remove(ADLS_CLIENT_SECRET) {
+        config.client_secret = Some(client_secret);
+    }
+
+    if let Some(authority_host) = properties.remove(ADLS_AUTHORITY_HOST) {
+        config.authority_host = Some(authority_host);
+    }
+
+    Ok(config)
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct AzureSasTokens(BTreeMap<String, String>);
+
+impl AzureSasTokens {
+    fn from_props(props: &HashMap<String, String>) -> Self {
+        Self(
+            props
+                .iter()
+                .filter_map(|(key, token)| {
+                    let host = key.strip_prefix(ADLS_SAS_TOKEN_HOST_PREFIX)?;
+                    Some((host.to_string(), token.clone()))
+                })
+                .collect(),
+        )
+    }
+
+    fn token_for(&self, host: &str) -> Option<&str> {
+        self.0
+            .get(host)
+            .map(String::as_str)
+            .filter(|token| !token.is_empty())
+    }
+}
+
+impl Debug for AzureSasTokens {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.0.keys().map(|host| (host, REDACTED_PROP_VALUE)))
+            .finish()
+    }
+}
+
+pub(crate) fn azdls_storage(
+    configured_scheme: &AzureStorageScheme,
+    storage_config: &StorageConfig,
+) -> Result<OpenDalStorage> {
+    Ok(OpenDalStorage::Azdls {
+        configured_scheme: configured_scheme.clone(),
+        config: azdls_config_parse(storage_config.props().clone())?.into(),
+        sas_tokens_by_host: AzureSasTokens::from_props(storage_config.props()),
+        operator_cache: operator_cache_from_config(storage_config),
+    })
+}
+
+impl AzureStoragePath {
+    fn host(&self) -> String {
+        let storage_service = match self.scheme {
+            AzureStorageScheme::Abfs | AzureStorageScheme::Abfss => "dfs",
+            AzureStorageScheme::Wasb | AzureStorageScheme::Wasbs => "blob",
+        };
+        format!(
+            "{}.{storage_service}.{}",
+            self.account_name, self.endpoint_suffix
+        )
+    }
+}
+
+pub(super) fn config_for_location(
+    config: &AzdlsConfig,
+    sas_tokens_by_host: &AzureSasTokens,
+    path: &AzureStoragePath,
+) -> Result<AzdlsConfig> {
+    let host = path.host();
+    let sas_token = match sas_tokens_by_host.token_for(&host) {
+        Some(token) if config.endpoint.is_none() => Some(token.to_string()),
+        _ => global_sas_token(config, path, &host)?,
+    };
+    Ok(AzdlsConfig {
+        sas_token,
+        ..config.clone()
+    })
+}
+
+fn global_sas_token(
+    config: &AzdlsConfig,
+    path: &AzureStoragePath,
+    host: &str,
+) -> Result<Option<String>> {
+    let Some(token) = config
+        .sas_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(None);
+    };
+    let is_account_pinned = config.account_name.as_deref() == Some(path.account_name.as_str());
+    let is_endpoint_pinned =
+        config.endpoint.is_some() || path.endpoint_suffix == PUBLIC_CLOUD_ENDPOINT_SUFFIX;
+    if is_account_pinned && is_endpoint_pinned {
+        return Ok(Some(token.to_string()));
+    }
+    Err(Error::new(
+        ErrorKind::DataInvalid,
+        format!(
+            "Storage::Azdls: {ADLS_SAS_TOKEN} is not sent to {host}. It goes only to the \
+             {ADLS_ACCOUNT_NAME} account on {PUBLIC_CLOUD_ENDPOINT_SUFFIX}. Set \
+             {ADLS_SAS_TOKEN_HOST_PREFIX}{host}, or set {ADLS_ACCOUNT_NAME} for a \
+             {PUBLIC_CLOUD_ENDPOINT_SUFFIX} host."
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::io::{ErrorKind as IoErrorKind, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    use iceberg::ErrorKind;
+    use iceberg::io::{StorageConfig, StorageFactory};
+    use opendal::layers::HttpClientLayer;
+    use opendal::raw::HttpClient;
+    use opendal::services::AzdlsConfig;
+
+    use super::{AzureSasTokens, azdls_config_parse, azdls_storage};
+    use crate::azdls::{AzureStoragePath, AzureStorageScheme};
+    use crate::{OpenDalStorage, OpenDalStorageFactory, OperatorCache};
+
+    #[test]
+    fn test_azdls_config_parse() {
+        let test_cases = vec![
+            (
+                "account name and key",
+                HashMap::from([
+                    (super::ADLS_ACCOUNT_NAME.to_string(), "test".to_string()),
+                    (super::ADLS_ACCOUNT_KEY.to_string(), "secret".to_string()),
+                ]),
+                Some(AzdlsConfig {
+                    account_name: Some("test".to_string()),
+                    account_key: Some("secret".to_string()),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "account name and SAS token",
+                HashMap::from([
+                    (super::ADLS_ACCOUNT_NAME.to_string(), "test".to_string()),
+                    (super::ADLS_SAS_TOKEN.to_string(), "token".to_string()),
+                ]),
+                Some(AzdlsConfig {
+                    account_name: Some("test".to_string()),
+                    sas_token: Some("token".to_string()),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "account name and ADD credentials",
+                HashMap::from([
+                    (super::ADLS_ACCOUNT_NAME.to_string(), "test".to_string()),
+                    (super::ADLS_CLIENT_ID.to_string(), "abcdef".to_string()),
+                    (super::ADLS_CLIENT_SECRET.to_string(), "secret".to_string()),
+                    (super::ADLS_TENANT_ID.to_string(), "12345".to_string()),
+                ]),
+                Some(AzdlsConfig {
+                    account_name: Some("test".to_string()),
+                    client_id: Some("abcdef".to_string()),
+                    client_secret: Some("secret".to_string()),
+                    tenant_id: Some("12345".to_string()),
+                    ..Default::default()
+                }),
+            ),
+        ];
+
+        for (name, properties, expected) in test_cases {
+            let config = azdls_config_parse(properties);
+            match expected {
+                Some(expected_config) => {
+                    assert!(config.is_ok(), "Test case {name} failed: {config:?}");
+                    assert_eq!(config.unwrap(), expected_config, "Test case: {name}");
+                }
+                None => {
+                    assert!(config.is_err(), "Test case {name} expected error.");
+                }
+            }
+        }
+    }
+
+    const SHARED_KEY: &str = "c2hhcmVkLWtleS1mb3ItdGVzdHM=";
+
+    const PUBLIC_HOST: &str = "myaccount.dfs.core.windows.net";
+
+    fn storage_from_props(scheme: AzureStorageScheme, props: &[(&str, &str)]) -> OpenDalStorage {
+        let storage_config = props
+            .iter()
+            .fold(StorageConfig::new(), |config, (key, value)| {
+                config.with_prop(*key, *value)
+            });
+        azdls_storage(&scheme, &storage_config).expect("azure storage builds from props")
+    }
+
+    fn spawn_recording_proxy() -> (String, JoinHandle<Option<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind recording proxy");
+        let address = listener.local_addr().expect("recording proxy address");
+        listener
+            .set_nonblocking(true)
+            .expect("non-blocking recording proxy");
+        let recorder = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == IoErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(_) => return None,
+                }
+            };
+            stream.set_nonblocking(false).ok()?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .ok()?;
+            let mut head = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).ok()?;
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .ok()?;
+            Some(String::from_utf8_lossy(&head).into_owned())
+        });
+        (format!("http://{address}"), recorder)
+    }
+
+    async fn request_head(storage: &OpenDalStorage, location: &str) -> String {
+        let (proxy_url, recorder) = spawn_recording_proxy();
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&proxy_url).expect("recording proxy url"))
+            .build()
+            .expect("proxied http client");
+        let (operator, relative_path) = storage
+            .create_operator(&location)
+            .unwrap_or_else(|e| panic!("resolve {location:?}: {e}"));
+        let operator = operator.layer(HttpClientLayer::new(HttpClient::with(client)));
+        let stat = operator.stat(relative_path).await;
+        assert!(stat.is_err(), "the recording proxy answers 404: {stat:?}");
+        recorder
+            .join()
+            .expect("recording proxy thread")
+            .unwrap_or_else(|| panic!("no request reached the recording proxy for {location:?}"))
+    }
+
+    fn request_line(head: &str) -> &str {
+        head.lines().next().unwrap_or_default()
+    }
+
+    fn assert_sent_to(head: &str, host: &str) {
+        assert!(
+            request_line(head).starts_with(&format!("HEAD http://{host}/")),
+            "request line {:?} does not go to {host}",
+            request_line(head)
+        );
+    }
+
+    fn assert_shared_key_without_sas(head: &str) {
+        assert!(
+            !request_line(head).contains("sig="),
+            "no SAS token may be sent: {:?}",
+            request_line(head)
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("\r\nauthorization: sharedkey "),
+            "expected the shared key credential: {head}"
+        );
+    }
+
+    fn assert_global_token_fails_closed(storage: &OpenDalStorage, location: &str, host: &str) {
+        let error = storage
+            .create_operator(&location)
+            .expect_err("the global SAS token must not reach an unpinned host");
+        assert_eq!(error.kind(), ErrorKind::DataInvalid, "{location:?}");
+        let message = error.message();
+        assert!(
+            message.contains(&format!("is not sent to {host}.")),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("adls.sas-token.{host}")),
+            "{message}"
+        );
+        assert!(message.contains("adls.account-name"), "{message}");
+        assert!(!message.contains("global-token"), "{message}");
+    }
+
+    #[test]
+    fn test_global_sas_token_without_account_name_fails_closed_for_any_host() {
+        let storage = storage_from_props(AzureStorageScheme::Abfss, &[(
+            "adls.sas-token",
+            "sv=2024-01-01&sig=global-token",
+        )]);
+
+        for (location, host) in [
+            (
+                "abfss://myfs@victim.dfs.attacker.invalid/a.parquet",
+                "victim.dfs.attacker.invalid",
+            ),
+            (
+                "abfss://myfs@otheraccount.dfs.core.windows.net/a.parquet",
+                "otheraccount.dfs.core.windows.net",
+            ),
+        ] {
+            assert_global_token_fails_closed(&storage, location, host);
+        }
+    }
+
+    #[test]
+    fn test_global_sas_token_with_account_name_fails_closed_off_the_public_cloud() {
+        let storage = storage_from_props(AzureStorageScheme::Abfss, &[
+            ("adls.sas-token", "sv=2024-01-01&sig=global-token"),
+            ("adls.account-name", "myaccount"),
+        ]);
+
+        for (location, host) in [
+            (
+                "abfss://myfs@myaccount.dfs.core.chinacloudapi.cn/a.parquet",
+                "myaccount.dfs.core.chinacloudapi.cn",
+            ),
+            (
+                "abfss://myfs@myaccount.dfs.attacker.invalid/a.parquet",
+                "myaccount.dfs.attacker.invalid",
+            ),
+            (
+                "abfss://myfs@myaccount.dfs.notcore.windows.net/a.parquet",
+                "myaccount.dfs.notcore.windows.net",
+            ),
+        ] {
+            assert_global_token_fails_closed(&storage, location, host);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_global_sas_token_reaches_the_pinned_public_cloud_account() {
+        let storage = storage_from_props(AzureStorageScheme::Abfs, &[
+            ("adls.sas-token", "sv=2024-01-01&sig=global-token"),
+            ("adls.account-name", "myaccount"),
+        ]);
+
+        let head = request_head(
+            &storage,
+            "abfs://myfs@myaccount.dfs.core.windows.net/a.parquet",
+        )
+        .await;
+
+        assert_sent_to(&head, PUBLIC_HOST);
+        assert!(request_line(&head).contains("sig=global-token"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn test_per_host_sas_token_is_sent_to_its_host() {
+        let storage = storage_from_props(AzureStorageScheme::Abfs, &[
+            (
+                "adls.sas-token.myaccount.dfs.core.windows.net",
+                "sv=2024-01-01&sig=public-token",
+            ),
+            (
+                "adls.sas-token.myaccount.dfs.core.chinacloudapi.cn",
+                "sv=2024-01-01&sig=china-token",
+            ),
+            ("adls.account-key", SHARED_KEY),
+        ]);
+
+        let public = request_head(
+            &storage,
+            "abfs://myfs@myaccount.dfs.core.windows.net/a.parquet",
+        )
+        .await;
+        let china = request_head(
+            &storage,
+            "abfs://myfs@myaccount.dfs.core.chinacloudapi.cn/a.parquet",
+        )
+        .await;
+
+        assert_sent_to(&public, PUBLIC_HOST);
+        assert!(
+            request_line(&public).contains("sig=public-token"),
+            "{public}"
+        );
+        assert!(!public.contains("china-token"), "{public}");
+        assert_sent_to(&china, "myaccount.dfs.core.chinacloudapi.cn");
+        assert!(request_line(&china).contains("sig=china-token"), "{china}");
+        assert!(!china.contains("public-token"), "{china}");
+    }
+
+    #[tokio::test]
+    async fn test_per_host_sas_token_for_wasb_uses_the_blob_host_key() {
+        let storage = storage_from_props(AzureStorageScheme::Wasb, &[
+            (
+                "adls.sas-token.myaccount.blob.core.windows.net",
+                "sv=2024-01-01&sig=blob-token",
+            ),
+            (
+                "adls.sas-token.myaccount.dfs.core.windows.net",
+                "sv=2024-01-01&sig=dfs-token",
+            ),
+            ("adls.account-key", SHARED_KEY),
+        ]);
+
+        let head = request_head(
+            &storage,
+            "wasb://myfs@myaccount.blob.core.windows.net/a.parquet",
+        )
+        .await;
+
+        assert!(request_line(&head).contains("sig=blob-token"), "{head}");
+        assert!(!head.contains("dfs-token"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn test_per_host_sas_token_is_not_sent_to_another_host() {
+        let storage = storage_from_props(AzureStorageScheme::Abfs, &[
+            (
+                "adls.sas-token.otheraccount.dfs.core.windows.net",
+                "sv=2024-01-01&sig=other-host",
+            ),
+            ("adls.sas-token.myaccount", "sv=2024-01-01&sig=account-only"),
+            (
+                "adls.sas-token.myaccount.core.windows.net",
+                "sv=2024-01-01&sig=no-service",
+            ),
+            (
+                "adls.sas-token.MYACCOUNT.dfs.core.windows.net",
+                "sv=2024-01-01&sig=other-case",
+            ),
+            ("adls.account-key", SHARED_KEY),
+        ]);
+
+        let head = request_head(
+            &storage,
+            "abfs://myfs@myaccount.dfs.core.windows.net/a.parquet",
+        )
+        .await;
+
+        assert_sent_to(&head, PUBLIC_HOST);
+        assert_shared_key_without_sas(&head);
+    }
+
+    #[tokio::test]
+    async fn test_per_host_sas_token_takes_precedence_over_the_global_token() {
+        let storage = storage_from_props(AzureStorageScheme::Abfs, &[
+            (
+                "adls.sas-token.myaccount.dfs.core.windows.net",
+                "sv=2024-01-01&sig=per-host-token",
+            ),
+            ("adls.sas-token", "sv=2024-01-01&sig=global-token"),
+            ("adls.account-name", "myaccount"),
+        ]);
+
+        let head = request_head(
+            &storage,
+            "abfs://myfs@myaccount.dfs.core.windows.net/a.parquet",
+        )
+        .await;
+
+        assert!(request_line(&head).contains("sig=per-host-token"), "{head}");
+        assert!(!head.contains("global-token"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn test_per_host_sas_token_is_used_where_the_global_token_is_not_pinned() {
+        let storage = storage_from_props(AzureStorageScheme::Abfs, &[
+            (
+                "adls.sas-token.otheraccount.dfs.core.windows.net",
+                "sv=2024-01-01&sig=per-host-token",
+            ),
+            ("adls.sas-token", "sv=2024-01-01&sig=global-token"),
+        ]);
+
+        let head = request_head(
+            &storage,
+            "abfs://myfs@otheraccount.dfs.core.windows.net/a.parquet",
+        )
+        .await;
+
+        assert_sent_to(&head, "otheraccount.dfs.core.windows.net");
+        assert!(request_line(&head).contains("sig=per-host-token"), "{head}");
+        assert!(!head.contains("global-token"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn test_empty_per_host_sas_token_falls_through_as_in_java() {
+        let with_global = storage_from_props(AzureStorageScheme::Abfs, &[
+            ("adls.sas-token.myaccount.dfs.core.windows.net", ""),
+            ("adls.sas-token", "sv=2024-01-01&sig=global-token"),
+            ("adls.account-name", "myaccount"),
+        ]);
+        let with_shared_key = storage_from_props(AzureStorageScheme::Abfs, &[
+            ("adls.sas-token.myaccount.dfs.core.windows.net", ""),
+            ("adls.account-key", SHARED_KEY),
+        ]);
+        let location = "abfs://myfs@myaccount.dfs.core.windows.net/a.parquet";
+
+        let global_head = request_head(&with_global, location).await;
+        let shared_key_head = request_head(&with_shared_key, location).await;
+
+        assert!(
+            request_line(&global_head).contains("sig=global-token"),
+            "{global_head}"
+        );
+        assert_shared_key_without_sas(&shared_key_head);
+    }
+
+    #[tokio::test]
+    async fn test_sas_token_look_alike_properties_are_never_sent_as_a_token() {
+        let storage = storage_from_props(AzureStorageScheme::Abfs, &[
+            (
+                "adls.sas-token-expires-at-ms.myaccount.dfs.core.windows.net",
+                "1767225600000",
+            ),
+            (
+                "ADLS.SAS-TOKEN.myaccount.dfs.core.windows.net",
+                "sv=2024-01-01&sig=upper-prefix",
+            ),
+            (
+                "adls.sas-tokenmyaccount.dfs.core.windows.net",
+                "sv=2024-01-01&sig=no-dot",
+            ),
+            ("adls.account-key", SHARED_KEY),
+        ]);
+
+        let head = request_head(
+            &storage,
+            "abfs://myfs@myaccount.dfs.core.windows.net/a.parquet",
+        )
+        .await;
+
+        assert!(!head.contains("1767225600000"), "{head}");
+        assert_shared_key_without_sas(&head);
+    }
+
+    #[tokio::test]
+    async fn test_empty_global_sas_token_counts_as_absent() {
+        let storage = storage_from_props(AzureStorageScheme::Abfs, &[
+            ("adls.sas-token", ""),
+            ("adls.account-key", SHARED_KEY),
+        ]);
+
+        let head = request_head(
+            &storage,
+            "abfs://myfs@otheraccount.dfs.core.windows.net/a.parquet",
+        )
+        .await;
+
+        assert_sent_to(&head, "otheraccount.dfs.core.windows.net");
+        assert_shared_key_without_sas(&head);
+    }
+
+    fn configured_endpoint_storage(
+        config: AzdlsConfig,
+        sas_props: &[(&str, &str)],
+    ) -> OpenDalStorage {
+        let sas_props = sas_props
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect::<HashMap<_, _>>();
+        OpenDalStorage::Azdls {
+            configured_scheme: AzureStorageScheme::Abfs,
+            config: Arc::new(config),
+            sas_tokens_by_host: AzureSasTokens::from_props(&sas_props),
+            operator_cache: OperatorCache::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_per_host_sas_token_is_not_sent_to_a_configured_endpoint() {
+        let storage = configured_endpoint_storage(
+            AzdlsConfig {
+                endpoint: Some("http://hosta.dfs.core.windows.net".to_string()),
+                account_key: Some(SHARED_KEY.to_string()),
+                ..Default::default()
+            },
+            &[(
+                "adls.sas-token.hostb.dfs.core.windows.net",
+                "sv=2024-01-01&sig=host-b-token",
+            )],
+        );
+
+        let head = request_head(&storage, "abfs://myfs@hostb.dfs.core.windows.net/a.parquet").await;
+
+        assert_sent_to(&head, "hosta.dfs.core.windows.net");
+        assert_shared_key_without_sas(&head);
+    }
+
+    #[tokio::test]
+    async fn test_global_sas_token_with_configured_endpoint_needs_only_the_account_pin() {
+        let china_endpoint = AzdlsConfig {
+            endpoint: Some("http://myaccount.dfs.core.chinacloudapi.cn".to_string()),
+            sas_token: Some("sv=2024-01-01&sig=global-token".to_string()),
+            ..Default::default()
+        };
+        let pinned = configured_endpoint_storage(
+            AzdlsConfig {
+                account_name: Some("myaccount".to_string()),
+                ..china_endpoint.clone()
+            },
+            &[],
+        );
+        let unpinned = configured_endpoint_storage(china_endpoint, &[]);
+        let location = "abfs://myfs@myaccount.dfs.core.chinacloudapi.cn/a.parquet";
+
+        let head = request_head(&pinned, location).await;
+
+        assert_sent_to(&head, "myaccount.dfs.core.chinacloudapi.cn");
+        assert!(request_line(&head).contains("sig=global-token"), "{head}");
+        assert_global_token_fails_closed(
+            &unpinned,
+            location,
+            "myaccount.dfs.core.chinacloudapi.cn",
+        );
+    }
+
+    #[test]
+    fn test_location_host_is_the_raw_authority_host_for_every_scheme() {
+        for (location, java_host) in [
+            (
+                "abfss://myfs@MyAccount.dfs.core.windows.net/a",
+                "MyAccount.dfs.core.windows.net",
+            ),
+            (
+                "abfs://myfs@MyAccount.dfs.core.chinacloudapi.cn/a",
+                "MyAccount.dfs.core.chinacloudapi.cn",
+            ),
+            (
+                "wasbs://myfs@MyAccount.blob.core.windows.net/a",
+                "MyAccount.blob.core.windows.net",
+            ),
+            (
+                "wasb://myfs@MyAccount.blob.core.usgovcloudapi.net",
+                "MyAccount.blob.core.usgovcloudapi.net",
+            ),
+        ] {
+            let path = location
+                .parse::<AzureStoragePath>()
+                .unwrap_or_else(|e| panic!("parse {location:?}: {e}"));
+            let url_host = url::Url::parse(location)
+                .expect("url parses the location")
+                .host_str()
+                .map(str::to_string);
+
+            assert_eq!(path.host(), java_host, "{location:?}");
+            assert_eq!(url_host.as_deref(), Some(java_host), "{location:?}");
+        }
+    }
+
+    #[test]
+    fn test_factory_storage_debug_names_sas_token_hosts_and_redacts_the_tokens() {
+        let storage_config = StorageConfig::new()
+            .with_prop(
+                "adls.sas-token.myaccount.dfs.core.windows.net",
+                "per-host-secret-value",
+            )
+            .with_prop("adls.sas-token", "global-secret-value")
+            .with_prop("adls.account-name", "myaccount");
+        let storage = OpenDalStorageFactory::Azdls {
+            configured_scheme: AzureStorageScheme::Abfss,
+        }
+        .build(&storage_config)
+        .expect("the factory builds the azure storage");
+
+        let debug = format!("{storage:?}");
+
+        assert!(!debug.contains("per-host-secret-value"), "{debug}");
+        assert!(!debug.contains("global-secret-value"), "{debug}");
+        assert!(
+            debug.contains(&format!("\"{PUBLIC_HOST}\": \"***\"")),
+            "{debug}"
+        );
+    }
+}

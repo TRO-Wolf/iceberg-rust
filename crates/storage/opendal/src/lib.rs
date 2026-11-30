@@ -362,11 +362,7 @@ impl StorageFactory for OpenDalStorageFactory {
             })),
             #[cfg(feature = "opendal-azdls")]
             OpenDalStorageFactory::Azdls { configured_scheme } => {
-                Ok(Arc::new(OpenDalStorage::Azdls {
-                    configured_scheme: configured_scheme.clone(),
-                    config: azdls_config_parse(config.props().clone())?.into(),
-                    operator_cache: operator_cache_from_config(config),
-                }))
+                Ok(Arc::new(azdls_storage(configured_scheme, config)?))
             }
             #[cfg(all(
                 not(feature = "opendal-memory"),
@@ -454,6 +450,8 @@ pub enum OpenDalStorage {
         configured_scheme: AzureStorageScheme,
         /// Azure DLS configuration.
         config: Arc<AzdlsConfig>,
+        #[serde(default)]
+        sas_tokens_by_host: AzureSasTokens,
         #[serde(skip, default)]
         operator_cache: OperatorCache<AzureStoragePath>,
     },
@@ -631,11 +629,12 @@ impl OpenDalStorage {
             OpenDalStorage::Azdls {
                 configured_scheme,
                 config,
+                sas_tokens_by_host,
                 operator_cache,
             } => {
                 // Parse/validate first so cache hits never construct an Operator.
                 let resolved = azdls_resolve(path, config, configured_scheme)?;
-                let op = resolved.cached_operator(config, operator_cache)?;
+                let op = resolved.cached_operator(config, sas_tokens_by_host, operator_cache)?;
                 Ok((op, resolved.relative_path))
             }
             #[cfg(all(
@@ -823,6 +822,7 @@ mod tests {
         let storage = OpenDalStorage::Azdls {
             configured_scheme: AzureStorageScheme::Abfss,
             config: std::sync::Arc::new(config),
+            sas_tokens_by_host: AzureSasTokens::default(),
             operator_cache: OperatorCache::default(),
         };
 
