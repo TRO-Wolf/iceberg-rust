@@ -190,12 +190,12 @@ fn unpinned_global_sas_token_advice(
     if path.endpoint_suffix != PUBLIC_CLOUD_ENDPOINT_SUFFIX {
         return format!(
             "It goes only to the {ADLS_ACCOUNT_NAME} account on {PUBLIC_CLOUD_ENDPOINT_SUFFIX}. \
-             Set {ADLS_SAS_TOKEN_HOST_PREFIX}{host} for this host."
+             If this token is for {host}, set {ADLS_SAS_TOKEN_HOST_PREFIX}{host} instead."
         );
     }
     format!(
-        "It goes only to the {ADLS_ACCOUNT_NAME} account. Set \
-         {ADLS_SAS_TOKEN_HOST_PREFIX}{host} for this host, or set {ADLS_ACCOUNT_NAME} to {}. \
+        "It goes only to the {ADLS_ACCOUNT_NAME} account. If this token is for {host}, set \
+         {ADLS_SAS_TOKEN_HOST_PREFIX}{host} instead, or set {ADLS_ACCOUNT_NAME} to {}. \
          {ADLS_ACCOUNT_NAME} limits this storage to that one account.",
         path.account_name
     )
@@ -401,7 +401,9 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.contains(&format!("Set adls.sas-token.{host} for this host.")),
+            message.contains(&format!(
+                "If this token is for {host}, set adls.sas-token.{host} instead."
+            )),
             "{message}"
         );
         assert!(!message.contains("limits this storage"), "{message}");
@@ -429,7 +431,8 @@ mod tests {
         assert_advises_only_a_per_host_token(&attacker, attacker_host);
         assert!(
             public.contains(
-                "Set adls.sas-token.otheraccount.dfs.core.windows.net for this host, or set \
+                "If this token is for otheraccount.dfs.core.windows.net, set \
+                 adls.sas-token.otheraccount.dfs.core.windows.net instead, or set \
                  adls.account-name to otheraccount."
             ),
             "{public}"
@@ -793,7 +796,7 @@ mod tests {
             ),
             "{message}"
         );
-        assert!(!message.contains("Set adls.sas-token."), "{message}");
+        assert!(!message.contains("If this token is for"), "{message}");
         assert!(!message.contains("core.windows.net"), "{message}");
     }
 

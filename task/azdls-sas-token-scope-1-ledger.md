@@ -567,8 +567,11 @@ Items marked **(R131)** are named in row R131. The others are recorded here only
   `from_opendal_error` keeps both. OpenDAL removes `sig` only on the Azure error-response path
   (`raw/azure.rs:289`, `censor_sas_uri`). The Critic's probe (`unit9-critic/probe-error-leak.log`)
   printed `context: { url: http://myaccount.dfs.core.windows.net/myfs/a.parquet?action=getStatus&sv=2024-01-01&sig=…`
-  and `error sending request for url (…&sig=…)` from a per-host token. The Critic reports that Java's
-  Azure SDK redacts `sig`, so this is not shared with Java. The leak predates this unit and applies to
+  and `error sending request for url (…&sig=…)` from a per-host token. In round 2 the Critic confirmed
+  that the Java SDK's HTTP logging redacts `sig`: azure-core 1.55.5 `HttpLoggingPolicy` runs URLs
+  through `UrlSanitizer`, and `sig` is not on the 12.24.1 `DataLakeHeadersAndQueryParameters`
+  allowlist. What Java puts in the exception text when a send fails is not decoded, so whether this
+  leak is shared with Java is open. The leak predates this unit and applies to
   the global token too, but this unit makes per-host and vended tokens live. Not fixed here: it needs
   an OpenDAL change or an error rewrite in the fork.
 - **(R131) (e) the port, for the SAS key too.** Java's lookup host keeps `:port` (§2.5). The fork's host
@@ -616,7 +619,7 @@ The independent Critic converged on `b6f08b92c` with no S1 or S2, and accepted d
 |---|---|
 | S3-1 | Recorded only: SAS `sig` in transport-error text (§8, row R131). |
 | S3-2 | The several-`@` divergence is now in the R131 sentence (§8). |
-| S3-3, S4(d) | The fail-closed message is now accurate for each case where it can fire (§3, step 3.4). The migration trap is in §4.2 and in R131. |
+| S3-3, S4(d) | The fail-closed message is now accurate for each case where it can fire (§3, design list item 3, its step 4). The migration trap is in §4.2 and in R131. |
 | S4(b) | Two tests pin that a per-host value is never rewritten (§9.2). |
 | S4(c) | `wasb[s]` corrected to parity, with the Critic's SDK evidence (§8). The `wasb` test now asserts the `.dfs.` destination. |
 | S4(e), S4(f) | R131 names departures A and B in one sentence. The earlier (d) clause is marked "SAS part fixed 2026-11-30". |
@@ -630,8 +633,8 @@ is set, the suffix is public, and the account differs.
 | Case | Advice | Pinned by |
 |---|---|---|
 | endpoint set in `AzdlsConfig`, no account | `With a configured endpoint it needs adls.account-name, and adls.sas-token.<host> keys do not apply.` No `Set adls.sas-token.`, no `core.windows.net`. | `test_global_sas_token_with_configured_endpoint_needs_only_the_account_pin` |
-| no endpoint, suffix not `core.windows.net` (account set or not) | `It goes only to the adls.account-name account on core.windows.net. Set adls.sas-token.<host> for this host.` No account advice. | `…with_account_name_fails_closed_off_the_public_cloud` (3 hosts), the `attacker.invalid` row of `…without_account_name_fails_closed_for_any_host` |
-| no endpoint, `core.windows.net`, no account | `… Set adls.sas-token.<host> for this host, or set adls.account-name to <account>. adls.account-name limits this storage to that one account.` | the `otheraccount.dfs.core.windows.net` row of `…without_account_name_fails_closed_for_any_host` |
+| no endpoint, suffix not `core.windows.net` (account set or not) | `It goes only to the adls.account-name account on core.windows.net. If this token is for <host>, set adls.sas-token.<host> instead.` No account advice. | `…with_account_name_fails_closed_off_the_public_cloud` (3 hosts), the `attacker.invalid` row of `…without_account_name_fails_closed_for_any_host` |
+| no endpoint, `core.windows.net`, no account | `… If this token is for <host>, set adls.sas-token.<host> instead, or set adls.account-name to <account>. adls.account-name limits this storage to that one account.` | the `otheraccount.dfs.core.windows.net` row of `…without_account_name_fails_closed_for_any_host` |
 
 ### 9.2 New tests
 
@@ -689,3 +692,16 @@ The Critic's X3 (`#[serde(default)]` removed) still survives; §8 records why.
 | `git diff --check` | 0 |
 
 Same CPU, job and cache settings as §7. `properties.rs` is 857 lines, under the default ceiling.
+
+## 10. Critic round 2 follow-ups (orchestrator)
+
+The Critic converged in round 2 with three S4 notes. The orchestrator applied all three:
+
+- **S4-1.** The refusal advice took the account and host from the location text and told the user to
+  configure them. A crafted location could then lead a user to point the global token at an
+  attacker's account. The advice is now conditional: "If this token is for <host>, set
+  adls.sas-token.<host> instead, or set adls.account-name to <account>." The tests pin the new text,
+  and the configured-endpoint test now checks that branch never gives the conditional advice.
+- **S4-2.** The §9.1 cross-reference now reads "§3, design list item 3, its step 4".
+- **S4-3.** §8 and R131 now say only what was checked: Java's SDK logging redacts `sig`, and the
+  Java exception text on a send failure is not decoded.
