@@ -207,16 +207,13 @@ Lifted by archival pass 7 (2026-11-29). Full context:
       `interop_rewrite_pos_deletes.rs` row) and `dev/java-interop/map.md` (the
       `run-interop-rewrite-pos-deletes.sh` row): the intended row is R136; use the `row R136`
       anchor form. Still present 2026-11-29. → same section.
-- [ ] **F-7 remaining — row R136 DV-aware remainder.** Verify before starting: F-24 (#266) and
-      F-RPD-COMMITS-1 (#304) landed after this box was written, and row R136 names its own
-      residues. → 2026-08 archive, "QUEUED (2026-08-25): engine-agreed order" section.
 - [ ] **R166 residues (1) and (2)** — the ORC stored-`_row_id` arm has no oracle; the ranged-split
       refusal is reachable through the public `PartitionWork` seam. Status on row R166. → same
       section.
-- [ ] **RePark-side hand-offs (consumer-owned; NOT verified by this pass)** from F-RDF-EVO-1,
-      F-16 residue 2, F-18, F-19 + F-20, F-21, F-22, F-23, F-24, F-25 and F-26: RePark repins and
-      registry-row closures. The fork half of each merged (#259–#267, #272); the state lives in
-      RePark's registry. → 2026-09 archive, each unit's section.
+Not fork work: the RePark-side hand-off boxes of F-RDF-EVO-1, F-16 residue 2, F-18, F-19 + F-20,
+F-21, F-22, F-23, F-24, F-25 and F-26 (RePark repins and registry-row closures) are owned by RePark.
+The fork half of each merged (#259–#267, #272). Their state lives in RePark's registry. → 2026-09
+archive, each unit's section.
 
 ## Archived increment narratives
 

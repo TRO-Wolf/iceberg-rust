@@ -71,11 +71,12 @@ reconstructing why a shipped increment did what it did).
   the priority home; Carried-forward; Archived-narratives), 77 archived (27 →
   [2026-08_audit-inspect-partitioning-v3.md](2026-08_audit-inspect-partitioning-v3.md),
   50 → [2026-09_v3-production-engine-asks.md](2026-09_v3-production-engine-asks.md)); every
-  archived unit's PR is on `main`. 6 items lifted into Carried-forward (the F-16 residue-2 ruling;
-  RPDF follow-ups R-13 and the bare `row 134` citations; the R136 remainder; the R166 residues; the
-  grouped, unverified RePark-side hand-offs). The how-to-use block, displaced below the R91 section
+  archived unit's PR is on `main`. 4 items lifted into Carried-forward (the F-16 residue-2 ruling;
+  RPDF follow-ups R-13 and the bare `row 134` citations; the R166 residues), plus one non-fork
+  pointer to the RePark-side hand-offs. The R136 "DV-aware remainder" box is not lifted: row R136
+  now names its own residues, so the row is its one home. The how-to-use block, displaced below the R91 section
   by later inserts, moved back to the intro; the pass-6 log block that had drifted into the U3
-  section's tail is archived with it. Live `todo.md` → 245 lines.
+  section's tail is archived with it. Live `todo.md` → 242 lines.
 - **2026-07-26** (pass 6 — size trigger, live `todo.md` was 2,012 lines; run by the RePark workstream
   under the hub concurrency-protocol claim of the same date): 38 `## ` / 0 `### ` pre-pass — 3 `## `
   kept live (the POST-BUNDLE QUEUE, the 2026-07-01 open queue reconciled in place with two explicit
