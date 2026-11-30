@@ -16,11 +16,66 @@
 // under the License.
 
 mod redact;
+#[cfg(any(
+    feature = "opendal-azdls",
+    feature = "opendal-s3",
+    feature = "opendal-gcs",
+    feature = "opendal-oss"
+))]
+mod wire_path;
 
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(all(
+    test,
+    any(
+        feature = "opendal-s3",
+        feature = "opendal-gcs",
+        feature = "opendal-oss"
+    )
+))]
+mod wire_path_tests;
+#[cfg(all(
+    test,
+    any(
+        feature = "opendal-azdls",
+        feature = "opendal-s3",
+        feature = "opendal-gcs",
+        feature = "opendal-oss"
+    )
+))]
+pub(crate) mod wire_test_support;
 
-pub(crate) use redact::{RedactedError, RedactingRetryInterceptor};
+pub(crate) use redact::{RedactedError, RedactingRetryInterceptor, redacted_location};
+#[cfg(feature = "opendal-azdls")]
+pub(crate) use wire_path::reject_dot_segments;
+#[cfg(any(
+    feature = "opendal-azdls",
+    feature = "opendal-s3",
+    feature = "opendal-gcs",
+    feature = "opendal-oss"
+))]
+pub(crate) use wire_path::{HttpBackend, reject_listed_dot_segments};
+#[cfg(any(
+    feature = "opendal-s3",
+    feature = "opendal-gcs",
+    feature = "opendal-oss"
+))]
+pub(crate) use wire_path::{checked_relative_path, location_bucket};
+
+#[cfg(not(any(
+    feature = "opendal-azdls",
+    feature = "opendal-s3",
+    feature = "opendal-gcs",
+    feature = "opendal-oss"
+)))]
+pub(crate) fn reject_listed_dot_segments(
+    _storage: &crate::OpenDalStorage,
+    _listed_location: &str,
+    _listed_path: &str,
+) -> iceberg::Result<()> {
+    Ok(())
+}
 
 pub(crate) fn is_truthy(value: &str) -> bool {
     ["true", "t", "1", "on"].contains(&value.to_lowercase().as_str())

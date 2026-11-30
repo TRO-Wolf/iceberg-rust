@@ -527,44 +527,8 @@ impl OpenDalStorage {
                 customized_credential_load,
                 operator_cache,
             } => {
-                // Derive the bucket from the URL host without building an Operator,
-                // so cache hits skip `s3_config_build` entirely.
-                let url = url::Url::parse(path).map_err(|e| {
-                    Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid s3 url: {path}: {e}"),
-                    )
-                })?;
-                let bucket = url.host_str().ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid s3 url: {path}, missing bucket"),
-                    )
-                })?;
-
-                // `s3`, `s3a` and `s3n` are aliases of one object store, as in Java
-                // `S3FileIO`. A location resolves under any alias, whichever one the
-                // storage was configured with.
-                let relative_path = match s3_relative_path(path, bucket) {
-                    Some(relative_path) => relative_path,
-                    None => {
-                        let accepted = S3_SCHEME_ALIASES
-                            .iter()
-                            .map(|&scheme| format!("{scheme}://{bucket}"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        return Err(Error::new(
-                            ErrorKind::DataInvalid,
-                            format!(
-                                "Invalid s3 url: {path}, should be one of \
-                                 [{accepted}] or a path under it (storage \
-                                 configured for scheme {configured_scheme})"
-                            ),
-                        ));
-                    }
-                };
-
-                let op = operator_cache.get_or_insert_with(bucket.to_string(), || {
+                let (bucket, relative_path) = s3_resolve(path, configured_scheme)?;
+                let op = operator_cache.get_or_insert_with(bucket, || {
                     s3_config_build(config, customized_credential_load, path)
                 })?;
                 Ok((op, relative_path))
@@ -574,27 +538,9 @@ impl OpenDalStorage {
                 config,
                 operator_cache,
             } => {
-                let url = url::Url::parse(path).map_err(|e| {
-                    Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid gcs url: {path}: {e}"),
-                    )
-                })?;
-                let bucket = url.host_str().ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid gcs url: {path}, bucket is required"),
-                    )
-                })?;
-                let relative_path = crate::utils::scheme_relative_path(path, &["gs"], bucket)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::DataInvalid,
-                            format!("Invalid gcs url: {path}, should be under gs://{bucket}"),
-                        )
-                    })?;
-                let op = operator_cache
-                    .get_or_insert_with(bucket.to_string(), || gcs_config_build(config, path))?;
+                let (bucket, relative_path) = gcs_resolve(path)?;
+                let op =
+                    operator_cache.get_or_insert_with(bucket, || gcs_config_build(config, path))?;
                 Ok((op, relative_path))
             }
             #[cfg(feature = "opendal-oss")]
@@ -602,27 +548,9 @@ impl OpenDalStorage {
                 config,
                 operator_cache,
             } => {
-                let url = url::Url::parse(path).map_err(|e| {
-                    Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid oss url: {path}: {e}"),
-                    )
-                })?;
-                let bucket = url.host_str().ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid oss url: {path}, missing bucket"),
-                    )
-                })?;
-                let relative_path = crate::utils::scheme_relative_path(path, &["oss"], bucket)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::DataInvalid,
-                            format!("Invalid oss url: {path}, should be under oss://{bucket}"),
-                        )
-                    })?;
-                let op = operator_cache
-                    .get_or_insert_with(bucket.to_string(), || oss_config_build(config, path))?;
+                let (bucket, relative_path) = oss_resolve(path)?;
+                let op =
+                    operator_cache.get_or_insert_with(bucket, || oss_config_build(config, path))?;
                 Ok((op, relative_path))
             }
             #[cfg(feature = "opendal-azdls")]

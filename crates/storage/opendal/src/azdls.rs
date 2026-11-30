@@ -25,9 +25,11 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::OperatorCache;
-use crate::utils::from_opendal_error;
+use crate::utils::{HttpBackend, from_opendal_error, redacted_location, reject_dot_segments};
 
 mod properties;
+#[cfg(test)]
+mod wire_path_tests;
 
 use properties::config_for_location;
 pub(crate) use properties::{AzureSasTokens, azdls_storage};
@@ -76,6 +78,12 @@ pub(crate) fn azdls_resolve<'a>(
     match_path_with_config(&path, config, configured_scheme)?;
 
     let relative_path = raw_path_after_authority(absolute_path, &path.scheme)?;
+    reject_dot_segments(
+        HttpBackend::Azdls,
+        absolute_path,
+        &path.filesystem,
+        relative_path,
+    )?;
 
     Ok(AzdlsResolved {
         relative_path,
@@ -176,7 +184,7 @@ fn match_path_with_config(
         ensure_data_valid!(
             configured_endpoint.starts_with(passed_http_scheme),
             "Storage::Azdls: Endpoint {} does not use the expected http scheme {}.",
-            configured_endpoint,
+            redacted_location(configured_endpoint),
             passed_http_scheme
         );
 
@@ -187,7 +195,7 @@ fn match_path_with_config(
             ends_with_expected_suffix,
             "Storage::Azdls: Endpoint suffix {} used with configured endpoint {}.",
             path.endpoint_suffix,
-            configured_endpoint,
+            redacted_location(configured_endpoint),
         );
     }
 
@@ -247,7 +255,7 @@ impl FromStr for AzureStoragePath {
         ensure_data_valid!(
             !filesystem.is_empty(),
             "AzureStoragePath: No container or filesystem name in path: {}",
-            path
+            redacted_location(path)
         );
 
         let (account_name, storage_service, endpoint_suffix) = parse_azure_storage_endpoint(&url)?;
@@ -273,7 +281,7 @@ fn raw_path_after_authority<'a>(location: &'a str, scheme: &AzureStorageScheme) 
                 ErrorKind::DataInvalid,
                 format!(
                     "AzureStoragePath: Path does not start with {scheme_prefix}: {}",
-                    location.escape_debug()
+                    redacted_location(location)
                 ),
             )
         })?;
@@ -283,7 +291,7 @@ fn raw_path_after_authority<'a>(location: &'a str, scheme: &AzureStorageScheme) 
     ensure_data_valid!(
         !path.contains(JAVA_REGEX_LINE_TERMINATORS),
         "AzureStoragePath: Line terminator in path: {}",
-        location.escape_debug()
+        redacted_location(location)
     );
     Ok(path)
 }

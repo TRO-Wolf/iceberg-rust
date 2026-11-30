@@ -599,6 +599,13 @@ refused connection (reqwest) and an error from the HTTP client (the conflict fet
     builds.
   - Whitespace inside a value ends the URL early, so the rest of the value shows. `http::Uri` rejects
     whitespace in a query (`uri/path.rs`, `build_query_map`), and `url::Url` percent-encodes it.
+  - **Correction (STORAGE-DOT-SEGMENT-1 round 2, 2026-11-30).** The two items above are reachable
+    through location text. A location is raw text, so a `"`, a space, `<` or `>` in a user-info password,
+    a query value or a fragment reaches an error message unencoded. STORAGE-DOT-SEGMENT-1 round 1 passed
+    locations through `redact_url_query_values`, and its Critic showed `abfs://myfs:Pass"Secret1@…` and
+    `?sig=Sig"Secret7` leak. Location text in error messages now goes through `redacted_location`
+    (`utils/redact.rs`), which does not depend on these terminators. See
+    `task/storage-dot-segment-1-ledger.md` §12.2.
 - **Over-redaction** (§4): a `}`, `]`, `'`, `;`, `\`, `.` or `!` directly after a redacted value is
   dropped with it. Recorded, not changed.
 - **OpenDAL's `censor_sas_uri` matches `sig=` with case** (`raw/azure.rs`, `starts_with("sig=")`). This
