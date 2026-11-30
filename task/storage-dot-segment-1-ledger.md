@@ -607,6 +607,8 @@ here). The alias reason stays in the `s3_relative_path` doc comment.
 
 **Not changed:** the Azure location errors in `azdls.rs` (`raw_path_after_authority`,
 `AzureStoragePath::from_str`) still print the location raw or through `escape_debug` (§11).
+**Corrected in round 3 (§13.2):** round 3 routes those Azure messages through `redacted_location`.
+§11 never had an entry for them; the "(§11)" above is wrong.
 
 **Tests.**
 - `redact.rs`: `test_a_location_password_is_redacted_whatever_characters_it_holds` (`"`, space, `<`, `>`,
@@ -761,9 +763,10 @@ commit on top of `2bda9a83e`.
 - No path was changed on the wire, so the F1 class stays closed. But a hostile or odd listing could make
   `delete_prefix` delete outside its prefix.
 
-**What OpenDAL still sends.** The emulated `GET …&directory=<listed directory>` happens inside OpenDAL,
-before any fork check. It only reads, and the directory goes in the query, so the path is not changed.
-`list` and `delete_prefix` cannot see or stop it. Recorded.
+**What OpenDAL still sends.** The emulated listing of a listed directory happens inside OpenDAL, before
+any fork check. On Azure it is `GET …&directory=<listed directory>`: it only reads, and the directory
+goes in the query, so the path is not changed. On fs it is a local directory read (round-4 wording fix,
+Critic H4). `list` and `delete_prefix` cannot see or stop it. Recorded.
 
 **The rule.** `storage_impl.rs` `reject_listed_path_outside_prefix`. A listed path is under the prefix
 when either:
@@ -842,6 +845,16 @@ Tests (the Critic's inputs and more):
 Not pinned by a test, because no `Storage` input reaches them:
 - `list stat did not produce metadata` (the slot is always filled, or the call has already failed);
 - the three `*_config_build` missing-bucket messages (the resolvers already proved the bucket).
+
+**Round 4 (Critic H2).** The Critic's round-3 mutants confirm this: E8 (the `list stat` message printed
+raw) and E9 (the `s3_config_build` missing-bucket message printed raw) each gave 0 red out of 175. Both
+messages are routed through `redacted_location` but not pinned. The reasons, from the code:
+- **E8.** `stat_incomplete_list_entries` (`lib.rs`) fills the slot of every entry it stats, or returns
+  the first `stat` error, and `list` returns that error with `?`. Every other slot was filled from the
+  list entry. So the `None` branch cannot run.
+- **E9.** `s3_config_build` runs only inside `create_operator`'s S3 arm, after `s3_resolve` has parsed the
+  same location and taken its bucket from `url.host_str()`. So the second `host_str()` is never `None`.
+  The same holds for `gcs_config_build` and `oss_config_build`.
 
 **Found, not fixed:** OpenDAL's own error context prints the relative key as `path: …`
 (`{ service: fs, path: tmp/…/a.parquet?sig=FsSecret }` in the fs test). That text is in the error's
@@ -999,3 +1012,64 @@ still fail in the `reqsign` dev-dependency, as at `699d22be9`.
 | `git diff --check` | 0 |
 
 `unit12/r3/tgt` and `unit12/r3/tgt-check` were deleted after the runs.
+
+## 14. Round 4 (Critic S4 notes)
+
+The Critic reviewed `d389ebed0` and converged with no S1, S2 or S3 (`u12c/r3/`). It left four S4 notes.
+Round 4 is one commit on top of `d389ebed0`.
+
+### 14.1 H1: which prefix the containment check gets
+
+Mutants E5 (`list` passes `relative_path` instead of the list root) and E6 (`delete_prefix` passes
+`relative_path` instead of the prefix with its `/`) each gave 0 red out of 175. The two differ only when
+the location has no trailing `/`: then `w/t` admits the sibling `w/tx/…`, and `w/t/` does not.
+
+New tests, through the production `Storage` and the wire listener. The S3 listing of `warehouse/w/`
+returns the sibling key `warehouse/wx/secret.parquet`:
+- `s3::test_s3_delete_prefix_without_a_trailing_slash_rejects_a_listed_sibling_key`
+- `s3::test_s3_list_without_a_trailing_slash_rejects_a_listed_sibling_key`
+
+Each calls the method on `s3://bucket/warehouse/w`, with no `/`. It requires:
+- no request line that names the secret;
+- `DataInvalid` with the message `Location s3://bucket/warehouse/wx/secret.parquet from the listing of
+  s3://bucket/warehouse/w is not under that prefix.`;
+- a positive control: `s3://bucket/warehouse/u`, also without a `/`, must send
+  `DELETE /bucket/warehouse/u/clean.parquet` or `HEAD /bucket/warehouse/u/clean.parquet`.
+
+`check_listing_is_rejected_before_it_reaches_the_wire` takes the rejected prefix and the clean prefix as
+given; the earlier helper now calls it.
+
+**Evidence.** The mutant harness ran on a copy of the round-4 worktree (`unit12/r4/newtree`) in its own
+target directory (`unit12/r4/tgt`, deleted afterwards). Each run printed
+`Compiling iceberg-storage-opendal v0.9.1 (…/unit12/r4/newtree/crates/storage/opendal)`. Population
+**177** (round 3's 175 plus these 2 tests). Logs: `unit12/r4/mutants.out`, `unit12/r4/mutlogs/`.
+
+| Mutant | Result | Red test |
+|---|---|---|
+| E5 `list` passes `relative_path` | 1 red out of 177 | `s3::test_s3_list_without_a_trailing_slash_rejects_a_listed_sibling_key` |
+| E6 `delete_prefix` passes `relative_path` | 1 red out of 177 | `s3::test_s3_delete_prefix_without_a_trailing_slash_rejects_a_listed_sibling_key` |
+| restore | 177 passed, 0 failed | |
+
+### 14.2 H2: messages routed but not pinned
+
+E8 and E9 survive by construction; §13.2 now records why.
+
+### 14.3 H3: portability of two tests
+
+Recorded; the tests are unchanged.
+- `storage_impl.rs` `test_write_new_conflict_on_fs_redacts_the_location` creates a file named
+  `a.parquet?sig=FsSecret`. `?` is not valid in a Windows file name, so this test fails on Windows. CI
+  only builds on Windows and runs the tests on Ubuntu. A Windows-safe name would need a key without
+  `?`, and then the message would carry no query value to redact, which is what the test pins. The
+  memory test keeps the `?sig=` case on every platform.
+- `test_delete_prefix_on_fs_deletes_a_prefix_that_is_neither_a_file_nor_a_directory` binds a Unix socket
+  under `std::env::temp_dir()`. With a typical macOS `$TMPDIR` the path is about 101 bytes, just inside
+  the 104-byte `sun_path` limit. A longer `$TMPDIR` or process id would make `bind` fail, and the test
+  would fail. It is compiled only on Unix.
+
+### 14.4 H4: wording
+
+- §12.2's "(§11)" note now carries a "corrected in round 3" line: round 3 redacted those Azure
+  messages, and §11 never had that entry.
+- R131 and §13.1 now say that the emulated listing is a read-only request with the directory in the
+  query on Azure, and a local directory read on fs.

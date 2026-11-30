@@ -97,8 +97,8 @@ mod s3 {
         BUCKET_TOKENS, RequestRecorder, STORAGE_METHODS, StorageMethod, WireListener,
         assert_every_method_rejects_before_any_request, check_generated_buckets,
         check_generated_keys, check_listed_path_is_rejected_before_it_reaches_the_wire,
-        is_dot_segment_rejection, object_store_listing, plain_http_client, replay_on_operator,
-        route_cached_operators,
+        check_listing_is_rejected_before_it_reaches_the_wire, is_dot_segment_rejection,
+        object_store_listing, plain_http_client, replay_on_operator, route_cached_operators,
     };
     use crate::{OpenDalStorage, OperatorCache};
 
@@ -196,6 +196,40 @@ mod s3 {
             "Location s3://bucket/other/secret.parquet from the listing of \
              s3://bucket/warehouse/v/ is not under that prefix.",
             "DELETE /bucket/warehouse/u/clean.parquet HTTP/1.1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_s3_delete_prefix_without_a_trailing_slash_rejects_a_listed_sibling_key() {
+        let listener = WireListener::start_with(object_store_listing);
+        let storage = listing_s3_storage(&listener);
+        check_listing_is_rejected_before_it_reaches_the_wire(
+            &storage,
+            &listener,
+            StorageMethod::DeletePrefix,
+            "s3://bucket/warehouse/w",
+            "Location s3://bucket/warehouse/wx/secret.parquet from the listing of \
+             s3://bucket/warehouse/w is not under that prefix.",
+            "s3://bucket/warehouse/u",
+            "DELETE /bucket/warehouse/u/clean.parquet HTTP/1.1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_s3_list_without_a_trailing_slash_rejects_a_listed_sibling_key() {
+        let listener = WireListener::start_with(object_store_listing);
+        let storage = listing_s3_storage(&listener);
+        check_listing_is_rejected_before_it_reaches_the_wire(
+            &storage,
+            &listener,
+            StorageMethod::List,
+            "s3://bucket/warehouse/w",
+            "Location s3://bucket/warehouse/wx/secret.parquet from the listing of \
+             s3://bucket/warehouse/w is not under that prefix.",
+            "s3://bucket/warehouse/u",
+            "HEAD /bucket/warehouse/u/clean.parquet HTTP/1.1",
         )
         .await;
     }

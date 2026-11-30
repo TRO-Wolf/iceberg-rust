@@ -634,6 +634,9 @@ pub(crate) const CLEAN_LISTED_KEY: &str = "warehouse/u/clean.parquet";
 #[cfg(any(feature = "opendal-s3", feature = "opendal-oss"))]
 pub(crate) const OUTSIDE_LISTED_KEY: &str = "other/secret.parquet";
 
+#[cfg(any(feature = "opendal-s3", feature = "opendal-oss"))]
+pub(crate) const SIBLING_LISTED_KEY: &str = "warehouse/wx/secret.parquet";
+
 #[cfg(feature = "opendal-azdls")]
 pub(crate) const OUTSIDE_LISTED_DIRECTORY: &str = "warehouse/v/../../other";
 
@@ -649,9 +652,11 @@ fn listed_directory(request_line: &str, prefix_marker: &str) -> Option<&'static 
         "warehouse/t",
         "warehouse/u",
         "warehouse/v",
+        "warehouse/w",
         "warehouse%2Ft",
         "warehouse%2Fu",
         "warehouse%2Fv",
+        "warehouse%2Fw",
     ]
     .into_iter()
     .find(|directory| lists(directory))
@@ -659,6 +664,7 @@ fn listed_directory(request_line: &str, prefix_marker: &str) -> Option<&'static 
         "warehouse%2Ft" => "warehouse/t",
         "warehouse%2Fu" => "warehouse/u",
         "warehouse%2Fv" => "warehouse/v",
+        "warehouse%2Fw" => "warehouse/w",
         other => other,
     })
 }
@@ -679,6 +685,7 @@ pub(crate) fn object_store_listing(request_line: &str) -> Option<(&'static str, 
     let directory = listed_directory(request_line, "prefix=")?;
     let key = match directory {
         "warehouse/v" => OUTSIDE_LISTED_KEY,
+        "warehouse/w" => SIBLING_LISTED_KEY,
         other => listed_key(other)?,
     };
     Some((
@@ -746,8 +753,28 @@ pub(crate) async fn check_listed_path_is_rejected_before_it_reaches_the_wire(
     expected_message: &str,
     clean_request_line: &str,
 ) {
-    let rejected_prefix = format!("{prefix_root}/{listed_directory}/");
-    let result = call_storage_method(storage, method, &rejected_prefix).await;
+    check_listing_is_rejected_before_it_reaches_the_wire(
+        storage,
+        listener,
+        method,
+        &format!("{prefix_root}/{listed_directory}/"),
+        expected_message,
+        &format!("{prefix_root}/u/"),
+        clean_request_line,
+    )
+    .await;
+}
+
+pub(crate) async fn check_listing_is_rejected_before_it_reaches_the_wire(
+    storage: &OpenDalStorage,
+    listener: &WireListener,
+    method: StorageMethod,
+    rejected_prefix: &str,
+    expected_message: &str,
+    clean_prefix: &str,
+    clean_request_line: &str,
+) {
+    let result = call_storage_method(storage, method, rejected_prefix).await;
 
     let request_lines = listener.take_request_lines();
     assert!(
@@ -762,7 +789,7 @@ pub(crate) async fn check_listed_path_is_rejected_before_it_reaches_the_wire(
     assert_eq!(error.kind(), ErrorKind::DataInvalid, "{error}");
     assert!(error.message().starts_with(expected_message), "{error}");
 
-    let _ = call_storage_method(storage, method, &format!("{prefix_root}/u/")).await;
+    let _ = call_storage_method(storage, method, clean_prefix).await;
     let request_lines = listener.take_request_lines();
     assert!(
         request_lines
