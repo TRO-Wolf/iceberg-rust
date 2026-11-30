@@ -27,9 +27,10 @@ use super::{
     raw_path_after_authority,
 };
 use crate::utils::wire_test_support::{
-    RequestRecorder, WireListener, assert_every_method_rejects_before_any_request,
-    check_generated_buckets, check_generated_keys, is_dot_segment_rejection, plain_http_client,
-    route_cached_operators,
+    RequestRecorder, StorageMethod, WireListener, assert_every_method_rejects_before_any_request,
+    azdls_listing, check_generated_buckets, check_generated_keys,
+    check_listed_escape_is_rejected_before_it_reaches_the_wire, is_dot_segment_rejection,
+    plain_http_client, route_cached_operators,
 };
 use crate::{OpenDalStorage, OperatorCache};
 
@@ -96,6 +97,57 @@ async fn test_azdls_dot_segment_key_is_rejected_before_it_reaches_another_contai
         )),
         "{error}"
     );
+    let _ = storage
+        .metadata(&format!("abfs://myfs@{ACCOUNT_HOST}/a.parquet"))
+        .await;
+    assert_eq!(listener.request_lines(), [
+        "HEAD /myfs/a.parquet?action=getStatus HTTP/1.1"
+    ]);
+}
+
+fn listing_azdls_storage(listener: &WireListener) -> OpenDalStorage {
+    let (storage, operator_cache) = azdls_storage(AzureStorageScheme::Abfs, AzdlsConfig {
+        endpoint: Some(format!("http://{ACCOUNT_HOST}")),
+        ..shared_key_config()
+    });
+    storage
+        .create_operator(&format!("abfs://myfs@{ACCOUNT_HOST}/warehouse/x.parquet"))
+        .expect("the clean location resolves");
+    route_cached_operators(
+        &operator_cache,
+        &plain_http_client(&[ACCOUNT_HOST], listener.address()),
+    );
+    storage
+}
+
+#[tokio::test]
+async fn test_azdls_delete_prefix_rejects_a_listed_name_before_it_deletes_in_another_container() {
+    let listener = WireListener::start_with(azdls_listing);
+    let storage = listing_azdls_storage(&listener);
+    check_listed_escape_is_rejected_before_it_reaches_the_wire(
+        &storage,
+        &listener,
+        StorageMethod::DeletePrefix,
+        &format!("abfs://myfs@{ACCOUNT_HOST}/warehouse"),
+        &format!("abfs://myfs@{ACCOUNT_HOST}/warehouse/t/../../../other/victim.parquet"),
+        "DELETE /myfs/warehouse/u/clean.parquet",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_azdls_list_rejects_a_listed_name_before_its_stat_reaches_another_container() {
+    let listener = WireListener::start_with(azdls_listing);
+    let storage = listing_azdls_storage(&listener);
+    check_listed_escape_is_rejected_before_it_reaches_the_wire(
+        &storage,
+        &listener,
+        StorageMethod::List,
+        &format!("abfs://myfs@{ACCOUNT_HOST}/warehouse"),
+        &format!("abfs://myfs@{ACCOUNT_HOST}/warehouse/t/../../../other/victim.parquet"),
+        "HEAD /myfs/warehouse/u/clean.parquet?action=getStatus HTTP/1.1",
+    )
+    .await;
 }
 
 #[tokio::test]

@@ -501,14 +501,16 @@ pub(crate) async fn assert_every_method_rejects_before_any_request(
         };
         assert!(is_dot_segment_rejection(&error), "{method:?}: {error}");
         assert!(
-            error.message().starts_with(&format!(
-                "Location {} has the dot segment {segment:?} in its request path.",
-                location.escape_debug()
-            )),
+            error.message().starts_with("Location ")
+                && error.message().contains(&format!(
+                    " has the dot segment {segment:?} in its request path."
+                )),
             "{method:?}: {error}"
         );
     }
 }
+
+pub(crate) type ListingResponder = fn(&str) -> Option<(&'static str, String)>;
 
 pub(crate) struct WireListener {
     address: SocketAddr,
@@ -516,24 +518,51 @@ pub(crate) struct WireListener {
     accept_thread: Option<JoinHandle<()>>,
 }
 
-fn read_request_head(stream: &mut TcpStream) -> String {
+fn read_request_line(stream: &mut TcpStream) -> String {
     let mut head = Vec::new();
-    let mut buffer = [0_u8; 1024];
-    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-        match stream.read(&mut buffer) {
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
             Ok(0) | Err(_) => break,
-            Ok(read) => head.extend_from_slice(&buffer[..read]),
+            Ok(_) => head.push(byte[0]),
         }
     }
-    String::from_utf8_lossy(&head)
+    let head = String::from_utf8_lossy(&head).to_string();
+    let body_length = head
         .lines()
-        .next()
-        .unwrap_or_default()
-        .to_string()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|length| length.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(0);
+    let mut body = vec![0_u8; body_length];
+    let _ = stream.read_exact(&mut body);
+    head.lines().next().unwrap_or_default().to_string()
+}
+
+fn wire_response(request_line: &str, listing: ListingResponder) -> String {
+    match listing(request_line) {
+        Some((content_type, body)) => format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+        None => {
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+        }
+    }
+}
+
+fn no_listing(_request_line: &str) -> Option<(&'static str, String)> {
+    None
 }
 
 impl WireListener {
     pub(crate) fn start() -> Self {
+        Self::start_with(no_listing)
+    }
+
+    pub(crate) fn start_with(listing: ListingResponder) -> Self {
         let listener =
             TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind the wire listener port");
         let address = listener
@@ -547,17 +576,16 @@ impl WireListener {
                     continue;
                 };
                 let _ = stream.set_read_timeout(Some(WIRE_LISTENER_READ_TIMEOUT));
-                let request_line = read_request_head(&mut stream);
+                let request_line = read_request_line(&mut stream);
                 if request_line == WIRE_LISTENER_STOP {
                     break;
                 }
+                let response = wire_response(&request_line, listing);
                 recorded_lines
                     .lock()
                     .expect("wire listener lock is not poisoned")
                     .push(request_line);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                );
+                let _ = stream.write_all(response.as_bytes());
             }
         });
         Self {
@@ -577,6 +605,20 @@ impl WireListener {
             .expect("wire listener lock is not poisoned")
             .clone()
     }
+
+    #[cfg(any(
+        feature = "opendal-azdls",
+        feature = "opendal-s3",
+        feature = "opendal-oss"
+    ))]
+    pub(crate) fn take_request_lines(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .request_lines
+                .lock()
+                .expect("wire listener lock is not poisoned"),
+        )
+    }
 }
 
 impl Drop for WireListener {
@@ -588,6 +630,113 @@ impl Drop for WireListener {
             let _ = accept_thread.join();
         }
     }
+}
+
+#[cfg(any(
+    feature = "opendal-azdls",
+    feature = "opendal-s3",
+    feature = "opendal-oss"
+))]
+pub(crate) const ESCAPING_LISTED_KEY: &str = "warehouse/t/../../../other/victim.parquet";
+
+#[cfg(any(
+    feature = "opendal-azdls",
+    feature = "opendal-s3",
+    feature = "opendal-oss"
+))]
+pub(crate) const CLEAN_LISTED_KEY: &str = "warehouse/u/clean.parquet";
+
+#[cfg(any(
+    feature = "opendal-azdls",
+    feature = "opendal-s3",
+    feature = "opendal-oss"
+))]
+fn listed_key_for(request_line: &str, prefix_marker: &str) -> Option<&'static str> {
+    let lists = |directory: &str| {
+        request_line.contains(&format!("{prefix_marker}warehouse/{directory}"))
+            || request_line.contains(&format!("{prefix_marker}warehouse%2F{directory}"))
+    };
+    if lists("t") {
+        Some(ESCAPING_LISTED_KEY)
+    } else if lists("u") {
+        Some(CLEAN_LISTED_KEY)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(feature = "opendal-s3", feature = "opendal-oss"))]
+pub(crate) fn object_store_listing(request_line: &str) -> Option<(&'static str, String)> {
+    if !request_line.starts_with("GET ") || !request_line.contains("list-type=2") {
+        return None;
+    }
+    let key = listed_key_for(request_line, "prefix=")?;
+    Some((
+        "application/xml",
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><Name>bucket</Name>\
+             <KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>\
+             <Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+             <ETag>&quot;e&quot;</ETag><Size>0</Size></Contents></ListBucketResult>"
+        ),
+    ))
+}
+
+#[cfg(feature = "opendal-azdls")]
+pub(crate) fn azdls_listing(request_line: &str) -> Option<(&'static str, String)> {
+    if !request_line.starts_with("GET ") || !request_line.contains("resource=filesystem") {
+        return None;
+    }
+    let name = listed_key_for(request_line, "directory=")?;
+    Some((
+        "application/json",
+        format!(
+            "{{\"paths\":[{{\"contentLength\":\"0\",\"etag\":\"e\",\"isDirectory\":\"false\",\
+             \"lastModified\":\"Thu, 01 Jan 2026 00:00:00 GMT\",\"name\":\"{name}\"}}]}}"
+        ),
+    ))
+}
+
+#[cfg(any(
+    feature = "opendal-azdls",
+    feature = "opendal-s3",
+    feature = "opendal-oss"
+))]
+pub(crate) async fn check_listed_escape_is_rejected_before_it_reaches_the_wire(
+    storage: &OpenDalStorage,
+    listener: &WireListener,
+    method: StorageMethod,
+    prefix_root: &str,
+    escaping_listed_location: &str,
+    clean_request_line: &str,
+) {
+    let escaping_prefix = format!("{prefix_root}/t/");
+    let result = call_storage_method(storage, method, &escaping_prefix).await;
+
+    let request_lines = listener.take_request_lines();
+    assert!(
+        !request_lines.iter().any(|line| line.contains("victim")),
+        "{method:?} of {escaping_prefix} sent a listed key out of its prefix: {request_lines:?}"
+    );
+    let Err(error) = result else {
+        panic!("{method:?} of {escaping_prefix} accepted the listed key: {request_lines:?}");
+    };
+    assert!(is_dot_segment_rejection(&error), "{error}");
+    assert!(
+        error.message().starts_with(&format!(
+            "Location {escaping_listed_location} has the dot segment \"..\" in its request path."
+        )),
+        "{error}"
+    );
+
+    let _ = call_storage_method(storage, method, &format!("{prefix_root}/u/")).await;
+    let request_lines = listener.take_request_lines();
+    assert!(
+        request_lines
+            .iter()
+            .any(|line| line.starts_with(clean_request_line)),
+        "the clean listed key did not reach the listener as {clean_request_line:?}: {request_lines:?}"
+    );
 }
 
 pub(crate) fn plain_http_client(resolved_hosts: &[&str], address: SocketAddr) -> HttpClient {

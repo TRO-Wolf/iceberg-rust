@@ -21,8 +21,13 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use iceberg::io::{FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage};
 use iceberg::{Error, ErrorKind, Result};
+use opendal::EntryMode;
+use opendal::raw::oio::List;
+use opendal::raw::{Access, OpList, normalize_path};
 
-use super::utils::{RedactedError, from_opendal_error, join_list_location};
+use super::utils::{
+    RedactedError, from_opendal_error, join_list_location, reject_listed_dot_segments,
+};
 use super::{
     OpenDalReader, OpenDalStorage, OpenDalWriter, buffer_to_bytes,
     file_meta_from_complete_list_entry, list_entry_metadata_complete, stat_incomplete_list_entries,
@@ -113,12 +118,38 @@ impl Storage for OpenDalStorage {
 
     async fn delete_prefix(&self, path: &str) -> Result<()> {
         let (op, relative_path) = self.create_operator(&path)?;
-        let path = if relative_path.ends_with('/') {
+        let base = &path[..path.len() - relative_path.len()];
+        let prefix = if relative_path.ends_with('/') {
             relative_path.to_string()
         } else {
             format!("{relative_path}/")
         };
-        Ok(op.remove_all(&path).await.map_err(from_opendal_error)?)
+        match op.stat(&prefix).await {
+            Ok(metadata) if metadata.mode() != EntryMode::DIR => {
+                op.delete(&prefix).await.map_err(from_opendal_error)?
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => {}
+            Err(error) => return Err(from_opendal_error(error)),
+        }
+        let (_, mut lister) = op
+            .inner()
+            .list(&normalize_path(&prefix), OpList::new().with_recursive(true))
+            .await
+            .map_err(from_opendal_error)?;
+        let mut deleter = op.deleter().await.map_err(from_opendal_error)?;
+        while let Some(entry) = lister.next().await.map_err(from_opendal_error)? {
+            reject_listed_dot_segments(
+                self,
+                &join_list_location(base, entry.path()),
+                entry.path(),
+            )?;
+            deleter
+                .delete(entry.path())
+                .await
+                .map_err(from_opendal_error)?;
+        }
+        deleter.close().await.map_err(from_opendal_error)
     }
 
     /// Recursively list every file under `prefix`, as Java `HadoopFileIO.listPrefix` does. # Notes
@@ -162,6 +193,7 @@ impl Storage for OpenDalStorage {
                 locations.push(location);
                 ready_meta.push(Some(file_meta_from_complete_list_entry(list_meta)));
             } else {
+                reject_listed_dot_segments(self, &location, entry.path())?;
                 let slot_idx = locations.len();
                 need_stat.push((slot_idx, entry.path().to_string()));
                 locations.push(location);

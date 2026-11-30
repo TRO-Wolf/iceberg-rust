@@ -26,6 +26,50 @@ fn props(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         .collect()
 }
 
+fn assert_location_errors_show_no_password(storage: &crate::OpenDalStorage, scheme: &str) {
+    for (location, rendered) in [
+        (
+            format!("{scheme}://u:Pass\"Secret@bucket/k.parquet"),
+            format!("{scheme}://u:REDACTED@bucket/k.parquet"),
+        ),
+        (
+            format!("{scheme}://u:Pass Secret<>@bucket/k.parquet?sig=Sig Secret#frag Secret"),
+            format!("{scheme}://u:REDACTED@bucket/k.parquet?sig=REDACTED#REDACTED"),
+        ),
+        (
+            format!("{scheme}://u:Pa/ssSecret@bucket/k.parquet"),
+            format!("{scheme}://u:REDACTED@bucket/k.parquet"),
+        ),
+        (
+            format!("{scheme}://u:PassSecret@bucket/k.parquet"),
+            format!("{scheme}://u:REDACTED@bucket/k.parquet"),
+        ),
+        (
+            format!("{scheme}:k.parquet?sig=QuerySecret#FragmentSecret"),
+            format!("{scheme}:k.parquet?sig=REDACTED#REDACTED"),
+        ),
+    ] {
+        let error = storage
+            .create_operator(&location)
+            .expect_err("a location with a user-info password does not resolve");
+        let text = format!("{error:?}");
+        assert!(!text.contains("Secret"), "{text}");
+        assert!(
+            error
+                .message()
+                .starts_with(&format!("Invalid {} url: {rendered}", service_name(scheme))),
+            "{text}"
+        );
+    }
+}
+
+fn service_name(scheme: &str) -> &str {
+    match scheme {
+        "gs" => "gcs",
+        other => other,
+    }
+}
+
 fn unchecked_relative_path(location: &str, schemes: &[&str]) -> String {
     let bucket = url::Url::parse(location)
         .expect("a generated location parses")
@@ -50,9 +94,10 @@ mod s3 {
     use super::{props, unchecked_relative_path};
     use crate::s3::{S3_SCHEME_ALIASES, s3_config_build, s3_config_parse};
     use crate::utils::wire_test_support::{
-        BUCKET_TOKENS, RequestRecorder, STORAGE_METHODS, WireListener,
+        BUCKET_TOKENS, RequestRecorder, STORAGE_METHODS, StorageMethod, WireListener,
         assert_every_method_rejects_before_any_request, check_generated_buckets,
-        check_generated_keys, is_dot_segment_rejection, plain_http_client, replay_on_operator,
+        check_generated_keys, check_listed_escape_is_rejected_before_it_reaches_the_wire,
+        is_dot_segment_rejection, object_store_listing, plain_http_client, replay_on_operator,
         route_cached_operators,
     };
     use crate::{OpenDalStorage, OperatorCache};
@@ -106,6 +151,56 @@ mod s3 {
             )),
             "{error}"
         );
+        let _ = storage.metadata("s3://bucket/key.parquet").await;
+        assert_eq!(listener.request_lines(), [
+            "HEAD /bucket/key.parquet HTTP/1.1"
+        ]);
+    }
+
+    fn listing_s3_storage(listener: &WireListener) -> OpenDalStorage {
+        let origin = format!("http://{}", listener.address());
+        let (storage, operator_cache) = s3_storage(&[(S3_ENDPOINT, origin.as_str())]);
+        storage
+            .create_operator(&"s3://bucket/warehouse/x.parquet")
+            .expect("the clean location resolves");
+        route_cached_operators(&operator_cache, &plain_http_client(&[], listener.address()));
+        storage
+    }
+
+    #[tokio::test]
+    async fn test_s3_delete_prefix_rejects_a_listed_key_before_it_deletes_in_another_bucket() {
+        let listener = WireListener::start_with(object_store_listing);
+        let storage = listing_s3_storage(&listener);
+        check_listed_escape_is_rejected_before_it_reaches_the_wire(
+            &storage,
+            &listener,
+            StorageMethod::DeletePrefix,
+            "s3://bucket/warehouse",
+            "s3://bucket/warehouse/t/../../../other/victim.parquet",
+            "DELETE /bucket/warehouse/u/clean.parquet HTTP/1.1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_s3_list_rejects_a_listed_key_before_its_stat_reaches_another_bucket() {
+        let listener = WireListener::start_with(object_store_listing);
+        let storage = listing_s3_storage(&listener);
+        check_listed_escape_is_rejected_before_it_reaches_the_wire(
+            &storage,
+            &listener,
+            StorageMethod::List,
+            "s3://bucket/warehouse",
+            "s3://bucket/warehouse/t/../../../other/victim.parquet",
+            "HEAD /bucket/warehouse/u/clean.parquet HTTP/1.1",
+        )
+        .await;
+    }
+
+    #[test]
+    fn test_s3_location_errors_show_no_user_info_password_query_value_or_fragment() {
+        let (storage, _) = s3_storage(&[]);
+        super::assert_location_errors_show_no_password(&storage, "s3");
     }
 
     #[tokio::test]
@@ -263,6 +358,21 @@ mod gcs {
         );
         let error = result.expect_err("the dot segment location must fail");
         assert!(is_dot_segment_rejection(&error), "{error}");
+        let _ = call_storage_method(
+            &storage,
+            StorageMethod::MultipartWriter,
+            "gs://bucket/key.parquet",
+        )
+        .await;
+        assert_eq!(listener.request_lines(), [
+            "POST /bucket/key.parquet?uploads HTTP/1.1"
+        ]);
+    }
+
+    #[test]
+    fn test_gcs_location_errors_show_no_user_info_password_query_value_or_fragment() {
+        let (storage, _) = gcs_storage(&[]);
+        super::assert_location_errors_show_no_password(&storage, "gs");
     }
 
     #[tokio::test]
@@ -347,9 +457,10 @@ mod oss {
     use super::{props, unchecked_relative_path};
     use crate::oss::{oss_config_build, oss_config_parse};
     use crate::utils::wire_test_support::{
-        RequestRecorder, WireListener, assert_every_method_rejects_before_any_request,
-        check_generated_buckets, check_generated_keys, is_dot_segment_rejection, plain_http_client,
-        route_cached_operators,
+        RequestRecorder, StorageMethod, WireListener,
+        assert_every_method_rejects_before_any_request, check_generated_buckets,
+        check_generated_keys, check_listed_escape_is_rejected_before_it_reaches_the_wire,
+        is_dot_segment_rejection, object_store_listing, plain_http_client, route_cached_operators,
     };
     use crate::{OpenDalStorage, OperatorCache};
 
@@ -394,6 +505,56 @@ mod oss {
         );
         let error = result.expect_err("the dot segment location must fail");
         assert!(is_dot_segment_rejection(&error), "{error}");
+        let _ = storage.metadata("oss://bucket/key.parquet").await;
+        assert_eq!(listener.request_lines(), ["HEAD /key.parquet HTTP/1.1"]);
+    }
+
+    fn listing_oss_storage(listener: &WireListener) -> OpenDalStorage {
+        let (storage, operator_cache) = oss_storage("http://oss.test");
+        storage
+            .create_operator(&"oss://bucket/warehouse/x.parquet")
+            .expect("the clean location resolves");
+        route_cached_operators(
+            &operator_cache,
+            &plain_http_client(&["bucket.oss.test"], listener.address()),
+        );
+        storage
+    }
+
+    #[tokio::test]
+    async fn test_oss_delete_prefix_rejects_a_listed_key_before_it_deletes_outside_its_prefix() {
+        let listener = WireListener::start_with(object_store_listing);
+        let storage = listing_oss_storage(&listener);
+        check_listed_escape_is_rejected_before_it_reaches_the_wire(
+            &storage,
+            &listener,
+            StorageMethod::DeletePrefix,
+            "oss://bucket/warehouse",
+            "oss://bucket/warehouse/t/../../../other/victim.parquet",
+            "DELETE /warehouse/u/clean.parquet HTTP/1.1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_oss_list_rejects_a_listed_key_before_its_stat_leaves_its_prefix() {
+        let listener = WireListener::start_with(object_store_listing);
+        let storage = listing_oss_storage(&listener);
+        check_listed_escape_is_rejected_before_it_reaches_the_wire(
+            &storage,
+            &listener,
+            StorageMethod::List,
+            "oss://bucket/warehouse",
+            "oss://bucket/warehouse/t/../../../other/victim.parquet",
+            "HEAD /warehouse/u/clean.parquet HTTP/1.1",
+        )
+        .await;
+    }
+
+    #[test]
+    fn test_oss_location_errors_show_no_user_info_password_query_value_or_fragment() {
+        let (storage, _) = oss_storage(OSS_ENDPOINT_URL);
+        super::assert_location_errors_show_no_password(&storage, "oss");
     }
 
     #[tokio::test]

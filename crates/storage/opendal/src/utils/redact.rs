@@ -144,6 +144,74 @@ fn is_url_terminator(character: char) -> bool {
     character.is_whitespace() || character.is_control() || matches!(character, '"' | '<' | '>')
 }
 
+pub(crate) fn redacted_location(location: &str) -> String {
+    let (scheme, rest) = match location.find(URL_SCHEME_SEPARATOR) {
+        Some(separator) => location.split_at(separator + URL_SCHEME_SEPARATOR.len()),
+        None => ("", location),
+    };
+    let mut redacted = String::with_capacity(location.len());
+    push_percent_encoded_terminators(scheme, &mut redacted);
+    let rest = match user_info_password_span(rest) {
+        Some((user, after_password)) => {
+            push_percent_encoded_terminators(user, &mut redacted);
+            redacted.push(':');
+            redacted.push_str(REDACTED);
+            after_password
+        }
+        None => rest,
+    };
+    let (before_fragment, fragment) = match rest.split_once('#') {
+        Some((before_fragment, fragment)) => (before_fragment, Some(fragment)),
+        None => (rest, None),
+    };
+    let (path, query) = match before_fragment.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (before_fragment, None),
+    };
+    push_percent_encoded_terminators(path, &mut redacted);
+    if let Some(query) = query {
+        redacted.push('?');
+        for (index, parameter) in query.split('&').enumerate() {
+            if index > 0 {
+                redacted.push('&');
+            }
+            let mut redacted_parameter = String::new();
+            push_redacted_query_parameter(parameter, &mut redacted_parameter);
+            push_percent_encoded_terminators(&redacted_parameter, &mut redacted);
+        }
+    }
+    if let Some(fragment) = fragment {
+        redacted.push('#');
+        if !fragment.is_empty() {
+            redacted.push_str(REDACTED);
+        }
+    }
+    redacted
+}
+
+fn user_info_password_span(authority_and_rest: &str) -> Option<(&str, &str)> {
+    let colon = authority_and_rest.find(':')?;
+    let user = &authority_and_rest[..colon];
+    if user.contains(['@', '/', '?', '#']) {
+        return None;
+    }
+    let user_info_end = authority_and_rest.rfind('@')?;
+    Some((user, &authority_and_rest[user_info_end..]))
+}
+
+fn push_percent_encoded_terminators(text: &str, redacted: &mut String) {
+    for character in text.chars() {
+        if is_url_terminator(character) {
+            let mut utf8 = [0_u8; 4];
+            for byte in character.encode_utf8(&mut utf8).bytes() {
+                redacted.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            redacted.push(character);
+        }
+    }
+}
+
 fn push_redacted_url_body(url_body: &str, redacted: &mut String) {
     let (before_fragment, fragment) = match url_body.split_once('#') {
         Some((before_fragment, fragment)) => (before_fragment, Some(fragment)),
@@ -218,7 +286,9 @@ mod tests {
 
     use opendal::layers::RetryInterceptor;
 
-    use super::{RedactedError, RedactingRetryInterceptor, redact_url_query_values};
+    use super::{
+        RedactedError, RedactingRetryInterceptor, redact_url_query_values, redacted_location,
+    };
     use crate::utils::from_opendal_error;
     use crate::utils::test_support::{ThreadEventCapture, error_chain_texts};
 
@@ -610,5 +680,79 @@ mod tests {
             error_chain_texts(&original).len()
         );
         assert_eq!(error_chain_texts(&converted).len(), 4);
+    }
+
+    const LOCATION_SECRET: &str = "LocationSecret";
+
+    #[test]
+    fn test_a_location_password_is_redacted_whatever_characters_it_holds() {
+        for password_tail in [
+            "\"", " ", "<", ">", "\t", "\n", "/", "?", "#", "@", ":", "%2F", "\u{a0}",
+        ] {
+            let location = format!(
+                "abfs://myfs:Pass{password_tail}{LOCATION_SECRET}@myaccount.dfs.core.windows.net/../otherfs/a.parquet"
+            );
+            assert_eq!(
+                redacted_location(&location),
+                "abfs://myfs:REDACTED@myaccount.dfs.core.windows.net/../otherfs/a.parquet",
+                "{location:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_location_query_value_and_fragment_are_redacted_whatever_characters_they_hold() {
+        for tail in [
+            "\"", " ", "<", ">", "\t", "\n", "@", "\u{a0}", ")", ",", ":",
+        ] {
+            let query = format!("gs://bucket/a.parquet?sig=Sig{tail}{LOCATION_SECRET}");
+            assert_eq!(
+                redacted_location(&query),
+                "gs://bucket/a.parquet?sig=REDACTED",
+                "{query:?}"
+            );
+            let fragment = format!("gs://bucket/a.parquet#frag{tail}{LOCATION_SECRET}");
+            assert_eq!(
+                redacted_location(&fragment),
+                "gs://bucket/a.parquet#REDACTED",
+                "{fragment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_location_without_secrets_is_rendered_unchanged_except_for_encoded_terminators() {
+        for (location, rendered) in [
+            (
+                "abfss://myfs@myaccount.dfs.core.windows.net/dir/a.parquet",
+                "abfss://myfs@myaccount.dfs.core.windows.net/dir/a.parquet",
+            ),
+            ("s3://bucket/a:b@c/d.parquet", "s3://bucket/a:b@c/d.parquet"),
+            (
+                "abfss://myfs@myaccount.dfs.core.windows.net:443/a@b",
+                "abfss://myfs@myaccount.dfs.core.windows.net:443/a@b",
+            ),
+            ("s3://bucket/dir/?prefix=a", "s3://bucket/dir/?prefix=a"),
+            ("s3://bucket/dir/#", "s3://bucket/dir/#"),
+            (
+                "abfss://..\t@myaccount.dfs.core.windows.net/a b\"<c>.parquet",
+                "abfss://..%09@myaccount.dfs.core.windows.net/a%20b%22%3Cc%3E.parquet",
+            ),
+            ("gs://bucket/a\u{a0}b", "gs://bucket/a%C2%A0b"),
+        ] {
+            assert_eq!(redacted_location(location), rendered, "{location:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_location_user_without_password_is_kept_and_a_query_name_is_kept() {
+        assert_eq!(
+            redacted_location("abfss://myfs@host/a?sig=x&sv=2024-01-01&BareSecret#f"),
+            "abfss://myfs@host/a?sig=REDACTED&sv=2024-01-01&REDACTED#REDACTED"
+        );
+        assert_eq!(
+            redacted_location("gs://u:pw@bucket/k"),
+            "gs://u:REDACTED@bucket/k"
+        );
     }
 }

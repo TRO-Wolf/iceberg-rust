@@ -32,7 +32,10 @@ pub use reqsign::{AwsCredential, AwsCredentialLoad};
 use reqwest::Client;
 use url::Url;
 
-use crate::utils::{HttpBackend, checked_relative_path, from_opendal_error, is_truthy};
+use crate::utils::{
+    HttpBackend, checked_relative_path, from_opendal_error, is_truthy, location_bucket,
+    redacted_location,
+};
 
 /// Parse iceberg props to s3 config.
 pub(crate) fn s3_config_parse(mut m: HashMap<String, String>) -> Result<S3Config> {
@@ -167,6 +170,29 @@ pub(crate) const S3_SCHEME_ALIASES: [&str; 3] = ["s3", "s3a", "s3n"];
 /// caller can reject it loudly.
 pub(crate) fn s3_relative_path<'a>(path: &'a str, bucket: &str) -> Result<Option<&'a str>> {
     checked_relative_path(HttpBackend::S3, path, &S3_SCHEME_ALIASES, bucket)
+}
+
+pub(crate) fn s3_resolve<'a>(
+    location: &'a str,
+    configured_scheme: &str,
+) -> Result<(String, &'a str)> {
+    let bucket = location_bucket(location, "s3", "missing bucket")?;
+    let Some(relative_path) = s3_relative_path(location, &bucket)? else {
+        let accepted = S3_SCHEME_ALIASES
+            .iter()
+            .map(|&scheme| format!("{scheme}://{bucket}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::new(
+            ErrorKind::DataInvalid,
+            format!(
+                "Invalid s3 url: {}, should be one of [{accepted}] or a path under it (storage \
+                 configured for scheme {configured_scheme})",
+                redacted_location(location)
+            ),
+        ));
+    };
+    Ok((bucket, relative_path))
 }
 
 /// Custom AWS credential loader.

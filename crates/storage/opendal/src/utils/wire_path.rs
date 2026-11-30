@@ -17,13 +17,14 @@
 
 use iceberg::{Error, ErrorKind, Result};
 
-use super::redact::redact_url_query_values;
+use super::redact::redacted_location;
 #[cfg(any(
     feature = "opendal-s3",
     feature = "opendal-gcs",
     feature = "opendal-oss"
 ))]
 use super::scheme_relative_path;
+use crate::OpenDalStorage;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum HttpBackend {
@@ -92,9 +93,20 @@ fn dot_segment_error(location: &str, segment: &str) -> Error {
         format!(
             "Location {} has the dot segment {segment:?} in its request path. The HTTP client \
              resolves dot segments, so the request goes to a different path.",
-            redact_url_query_values(&location.escape_debug().to_string())
+            redacted_location(location)
         ),
     )
+}
+
+fn reject_key_dot_segments(
+    backend: HttpBackend,
+    location: &str,
+    relative_path: &str,
+) -> Result<()> {
+    match key_dot_segment(backend, relative_path) {
+        Some(segment) => Err(dot_segment_error(location, &segment)),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn reject_dot_segments(
@@ -106,10 +118,59 @@ pub(crate) fn reject_dot_segments(
     if backend.is_bucket_in_path() && is_url_dot_segment(bucket) {
         return Err(dot_segment_error(location, bucket));
     }
-    match key_dot_segment(backend, relative_path) {
-        Some(segment) => Err(dot_segment_error(location, &segment)),
-        None => Ok(()),
-    }
+    reject_key_dot_segments(backend, location, relative_path)
+}
+
+pub(crate) fn reject_listed_dot_segments(
+    storage: &OpenDalStorage,
+    listed_location: &str,
+    listed_path: &str,
+) -> Result<()> {
+    let backend = match storage {
+        #[cfg(feature = "opendal-azdls")]
+        OpenDalStorage::Azdls { .. } => HttpBackend::Azdls,
+        #[cfg(feature = "opendal-s3")]
+        OpenDalStorage::S3 { .. } => HttpBackend::S3,
+        #[cfg(feature = "opendal-gcs")]
+        OpenDalStorage::Gcs { .. } => HttpBackend::Gcs,
+        #[cfg(feature = "opendal-oss")]
+        OpenDalStorage::Oss { .. } => HttpBackend::Oss,
+        #[cfg(feature = "opendal-memory")]
+        OpenDalStorage::Memory { .. } => return Ok(()),
+        #[cfg(feature = "opendal-fs")]
+        OpenDalStorage::LocalFs { .. } => return Ok(()),
+    };
+    reject_key_dot_segments(backend, listed_location, listed_path)
+}
+
+#[cfg(any(
+    feature = "opendal-s3",
+    feature = "opendal-gcs",
+    feature = "opendal-oss"
+))]
+pub(crate) fn location_bucket(
+    location: &str,
+    service: &str,
+    missing_bucket: &str,
+) -> Result<String> {
+    let url = url::Url::parse(location).map_err(|error| {
+        Error::new(
+            ErrorKind::DataInvalid,
+            format!(
+                "Invalid {service} url: {}: {error}",
+                redacted_location(location)
+            ),
+        )
+    })?;
+    url.host_str().map(str::to_string).ok_or_else(|| {
+        Error::new(
+            ErrorKind::DataInvalid,
+            format!(
+                "Invalid {service} url: {}, {missing_bucket}",
+                redacted_location(location)
+            ),
+        )
+    })
 }
 
 #[cfg(any(
@@ -271,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rejection_message_redacts_credentials_and_escapes_control_characters() {
+    fn test_rejection_message_redacts_credentials_and_encodes_control_characters() {
         let location = "s3://user:PasswordSecret@bucket/a/../b\n?sig=SignatureSecret";
         for &(backend, _, _) in BACKEND_RULES {
             let error = reject_dot_segments(backend, location, "bucket", "a/../b\n")
@@ -284,7 +345,7 @@ mod tests {
             assert!(!message.contains('\n'), "{message}");
             assert!(
                 message.starts_with(
-                    "Location s3://user:REDACTED@bucket/a/../b\\n?sig=REDACTED has the dot segment \"..\" in its request path."
+                    "Location s3://user:REDACTED@bucket/a/../b%0A?sig=REDACTED has the dot segment \"..\" in its request path."
                 ),
                 "{message}"
             );
