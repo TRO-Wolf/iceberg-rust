@@ -31,6 +31,8 @@ reconstructing why a shipped increment did what it did).
 
 | File | Covers |
 |---|---|
+| [2026-09_v3-production-engine-asks.md](2026-09_v3-production-engine-asks.md) | **2026-09-01 → 09-21 (pass-scoped).** The V3 production work plan units PR-1 … PR-7 (#251–#258); the DV container-close and maintenance series F-6b / F-6c / F-8 / F-16r / F-16 residue 2 / F-18 … F-26 / R91 (#245–#267); F-RDF-EVO-1 (#272); F-REWRITE-SIZE-1 remediation and F-S3ROOT-1 (#280/#281); F-GLUE-REPLACE-1 (#282); the RePark engine asks F-PROMOTE-READ-1 … F-STAGE-ONLY-2 (#285–#341, incl. F-TRANSFORM-ARROW-TYPES-1 #315 and F-BRANCH-SCHEMA-1 #324); the hasIds reader bug (fixed later by #379). Added by archival pass 7 (2026-11-29). |
+| [2026-08_audit-inspect-partitioning-v3.md](2026-08_audit-inspect-partitioning-v3.md) | **2026-08-08 → 08-31 (pass-scoped).** The 2026-08 audit-hardening bundle (#191) and U3 midpoint row-group selection (#190); the FW / FB inspect units (#192–#199); PT-0, F-1 and the conductor-16 partitioning unification (#200–#206); the `RewritePositionDeleteFiles` size gate (#207–#213); F-7 U1 / U3 and the R166 interop leg (#225–#227); the 1,000-line Rust file gate (#230); F-16 + F-7, F-9 + F-15, F-14, F-17 (#232–#237); the SEPMO move (#240); F-6 (#244); the engine-agreed queue. Added by archival pass 7 (2026-11-29). |
 | [2026-07_audit-hardening-engine-trust.md](2026-07_audit-hardening-engine-trust.md) | **2026-07-01 → 07-26 (pass-scoped).** The engine-first era: commit-outcome taxonomy (#144) + the 07-01 review follow-ups; the 07-09 overnight and 07-10 audit-tier-1 Mode-B bundles; SEPMO canon v2.2; the 07-15/16/17 remediation arc (replace-table atomicity #149, R158 battery #150, BUG-002 scan wiring #154, G1/G2/G3 type-string parity #155–#157); the 07-17 overnight block (A-units; B/C/E lifted to Carried-forward) + the 07-18 follow-ups bundle (#162); the POST-D1 groups (#170/#171); the back-to-goal block (PartitionExpr honest-children #172, engine-trust bundle #173); the 2026-07-26 SEPMO v2.3 re-bind (#175) + post-D1/POST-BUNDLE planning narratives; the 07-10 zero-width transform hardening. Added by archival pass 6 (2026-07-26). |
 | [2026-06_charter-8hour-blocks.md](2026-06_charter-8hour-blocks.md) | **2026-06-13 → 06-19 (pass-scoped).** The superseded near-full-parity queue (multi-spec / geometry / encryption lifted to Carried-forward); the conflict-validation + multi-spec charter and post-charter maintenance surface; 8-hour-plan Blocks 2–10 (BatchScan, RewriteTablePath, Avro read+write, TypeUtil, ORC read, events/listeners) + the roadmap check; the OverwriteFiles C1 DONE unit; the three 2026-06-13 LANDED sections (RewriteFiles delete-ADD surface, `caseSensitive`, `deleteFromRowFilter`). Added by archival pass 6 (2026-07-26). |
 | [2026-06_wave6-wave7.md](2026-06_wave6-wave7.md) | **Waves 6–7 (PRs #43–#47; pass-scoped).** Wave 6 — the I increments (I1 theta-blob interop, I2 view-metadata interop, I3 data-level WAP interop, all LANDED) + the O increments (O1 MemoryCatalog optimistic-concurrency CAS, O2 partition-stats incremental+exotic-type residue, O3 divergence burn-down — type-name case / sort-order bind / manifest-list order / map-value avro naming, incl. its O3 REVIEWER sub-section); Wave 7 — the R increments (R1 SQL-catalog base-location CAS + doctest fixes, R2 partition-stats interop chain extension incl. UUID, R3 partition-stats time/fixed/binary exotic-type interop + 7b fail-closed). Added by archival pass 5 (2026-06-13). |
@@ -50,6 +52,8 @@ reconstructing why a shipped increment did what it did).
 | why a shipped write action behaves as it does | [phase2.md](phase2.md) (grep the action name) |
 | the residual / inspection / interop increment notes | [phase3.md](phase3.md) |
 | the schema/partition/snapshot evolution increment notes | [phase1.md](phase1.md) |
+| a 2026-09 unit (PR-1 … PR-7, F-18 … F-26, a RePark `F-…-1` engine ask) | [2026-09_v3-production-engine-asks.md](2026-09_v3-production-engine-asks.md) (grep the unit id) |
+| a 2026-08 unit (FW / FB / PT, the RPDF size gate, F-7 U1 / U3, F-14 … F-17) | [2026-08_audit-inspect-partitioning-v3.md](2026-08_audit-inspect-partitioning-v3.md) (grep the unit id) |
 | the archival procedure / how to run the next pass | [compaction/SKILL.md](../../.agents/skills/compaction/SKILL.md) §Todo Archival |
 
 ## Pointers
@@ -61,6 +65,18 @@ reconstructing why a shipped increment did what it did).
 
 ## Archival log
 
+- **2026-11-29** (pass 7 — size trigger, live `todo.md` was 2,143 lines with 62 stale ACTIVE
+  headers; owner-approved the same day): 81 `## ` / 0 `### ` pre-pass — 4 `## ` kept live (the
+  POST-BUNDLE QUEUE, whose QC item is still open on `main`; the 2026-07-01 queue the Roadmap names as
+  the priority home; Carried-forward; Archived-narratives), 77 archived (27 →
+  [2026-08_audit-inspect-partitioning-v3.md](2026-08_audit-inspect-partitioning-v3.md),
+  50 → [2026-09_v3-production-engine-asks.md](2026-09_v3-production-engine-asks.md)); every
+  archived unit's PR is on `main`. 4 items lifted into Carried-forward (the F-16 residue-2 ruling;
+  RPDF follow-ups R-13 and the bare `row 134` citations; the R166 residues), plus one non-fork
+  pointer to the RePark-side hand-offs. The R136 "DV-aware remainder" box is not lifted: row R136
+  now names its own residues, so the row is its one home. The how-to-use block, displaced below the R91 section
+  by later inserts, moved back to the intro; the pass-6 log block that had drifted into the U3
+  section's tail is archived with it. Live `todo.md` → 242 lines.
 - **2026-07-26** (pass 6 — size trigger, live `todo.md` was 2,012 lines; run by the RePark workstream
   under the hub concurrency-protocol claim of the same date): 38 `## ` / 0 `### ` pre-pass — 3 `## `
   kept live (the POST-BUNDLE QUEUE, the 2026-07-01 open queue reconciled in place with two explicit
