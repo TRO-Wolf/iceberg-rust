@@ -31,13 +31,13 @@ repository = { workspace = true }
 [dependencies]
 async-trait = { workspace = true }
 iceberg = { workspace = true }
-sqlx = { version = "0.8.1", features = ["any"], default-features = false }
+sqlx = { version = "0.9.1", features = ["any"], default-features = false }
 strum = { workspace = true }
 
 [dev-dependencies]
 itertools = { workspace = true }
 regex = { workspace = true }
-sqlx = { version = "0.8.1", features = [
+sqlx = { version = "0.9.1", features = [
   "tls-rustls",
   "runtime-tokio",
   "any",

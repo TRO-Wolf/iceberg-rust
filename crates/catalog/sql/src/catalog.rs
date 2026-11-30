@@ -30,7 +30,7 @@ use iceberg::{
     TableCommit, TableCreation, TableIdent, ViewCreation,
 };
 use sqlx::any::{AnyPoolOptions, AnyQueryResult, AnyRow, install_default_drivers};
-use sqlx::{Any, AnyPool, Row, Transaction};
+use sqlx::{Any, AnyPool, AssertSqlSafe, Row, Transaction};
 
 use crate::error::{
     from_sqlx_commit_error, from_sqlx_error, no_such_namespace_err, no_such_table_err,
@@ -377,7 +377,7 @@ impl SqlCatalog {
             .await
             .map_err(from_sqlx_error)?;
 
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "CREATE TABLE IF NOT EXISTS {CATALOG_TABLE_NAME} (
                 {CATALOG_FIELD_CATALOG_NAME} VARCHAR(255) NOT NULL,
                 {CATALOG_FIELD_TABLE_NAMESPACE} VARCHAR(255) NOT NULL,
@@ -386,19 +386,19 @@ impl SqlCatalog {
                 {CATALOG_FIELD_PREVIOUS_METADATA_LOCATION_PROP} VARCHAR(1000),
                 {CATALOG_FIELD_RECORD_TYPE} VARCHAR(5),
                 PRIMARY KEY ({CATALOG_FIELD_CATALOG_NAME}, {CATALOG_FIELD_TABLE_NAMESPACE}, {CATALOG_FIELD_TABLE_NAME}))"
-        ))
+        )))
         .execute(&pool)
         .await
         .map_err(from_sqlx_error)?;
 
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "CREATE TABLE IF NOT EXISTS {NAMESPACE_TABLE_NAME} (
                 {CATALOG_FIELD_CATALOG_NAME} VARCHAR(255) NOT NULL,
                 {NAMESPACE_FIELD_NAME} VARCHAR(255) NOT NULL,
                 {NAMESPACE_FIELD_PROPERTY_KEY} VARCHAR(255),
                 {NAMESPACE_FIELD_PROPERTY_VALUE} VARCHAR(1000),
                 PRIMARY KEY ({CATALOG_FIELD_CATALOG_NAME}, {NAMESPACE_FIELD_NAME}, {NAMESPACE_FIELD_PROPERTY_KEY}))"
-        ))
+        )))
         .execute(&pool)
         .await
         .map_err(from_sqlx_error)?;
@@ -439,7 +439,7 @@ impl SqlCatalog {
     async fn fetch_rows(&self, query: &str, args: Vec<Option<&str>>) -> Result<Vec<AnyRow>> {
         let query_with_placeholders = self.replace_placeholders(query);
 
-        let mut sqlx_query = sqlx::query(&query_with_placeholders);
+        let mut sqlx_query = sqlx::query(AssertSqlSafe(query_with_placeholders));
         for arg in args {
             sqlx_query = sqlx_query.bind(arg);
         }
@@ -472,7 +472,7 @@ impl SqlCatalog {
     ) -> Result<AnyQueryResult> {
         let query_with_placeholders = self.replace_placeholders(query);
 
-        let mut sqlx_query = sqlx::query(&query_with_placeholders);
+        let mut sqlx_query = sqlx::query(AssertSqlSafe(query_with_placeholders));
         for arg in args {
             sqlx_query = sqlx_query.bind(arg);
         }
