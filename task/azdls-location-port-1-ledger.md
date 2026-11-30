@@ -24,7 +24,9 @@
 `fix/storage-dot-segment-escape` (PR #397), stacked on #396, #394 and #393. None is merged. Review the
 unit as `git diff 529b6c1bd..HEAD`. Round 1 is `699646ff1`. Round 2 (§11, `12e1ef56f`) replaces
 decision 11 by the coordinator's ruling. Round 3 (§12) is the commit after it: it corrects the Java
-port claims after the Critic's offline Java run, and adds tests the Critic asked for.
+port claims after the Critic's offline Java run, and adds tests the Critic asked for. Round 4 (§13) is
+the commit after `b7a84f13c`: IPv6 and trailing-character records, and a host guard in the test HTTP
+client.
 **Matrix:** row R131 (FileIO), status unchanged (✅). Residue (e) of AZDLS-OPERATOR-CACHE-KEY-1 is fixed.
 **Files:**
 
@@ -33,7 +35,8 @@ port claims after the Critic's offline Java run, and adds tests the Critic asked
 | `crates/storage/opendal/src/azdls.rs` | 966 → 775 | `AzureStoragePath.port`; `as_endpoint` adds the port; `split_raw_authority` and `raw_location_port`; two test literals get `port: None`; the endpoint and cache tests move out (below) |
 | `crates/storage/opendal/src/azdls/endpoint_tests.rs` | new → 254 | the 228 test lines that followed `test_azure_storage_path_endpoint` in `azdls.rs`, moved verbatim (4-space dedent, checked by script), plus header and imports |
 | `crates/storage/opendal/src/azdls/properties.rs` | 893 → 933 (round 1) → 926 | `host()` adds the port; the global-token pin needs no port; one advice branch; declares the test module; round 2 replaces the account-key rejection with `shared_key_account_name` |
-| `crates/storage/opendal/src/azdls/properties/location_port_tests.rs` | new → 529 (round 1) → 637 (round 2) → 726 | the 15 tests of §5.3 (round 2 removes one and adds four; round 3 splits one and adds two) |
+| `crates/storage/opendal/src/azdls/properties/location_port_tests.rs` | new → 529 (round 1) → 637 (round 2) → 726 (round 3) → 737 | the 15 tests of §5.3 (round 2 removes one and adds four; round 3 splits one and adds two; round 4 moves and adds rows) |
+| `crates/storage/opendal/src/utils/wire_test_support.rs` | 809 → 842 (round 4) | test-only: `plain_http_client` refuses every host but its own and loopback addresses, and follows no redirect |
 | `docs/parity/GAP_MATRIX.md`, this ledger | | one dated R131 sentence; this record |
 | `task/azdls-sas-token-scope-1-ledger.md` | | round 3: one dated correction line under §8 "Corrected in round 2" |
 
@@ -132,8 +135,9 @@ The port is the text after the first `:` of the authority. When that text is not
 
 **Corrected in round 3.** Before that, `java.net.URL(String)` trims every leading and trailing
 character at or below U+0020 from the whole spec. Java's endpoint is `"https://" + host`, so a
-whitespace or C0 control character right after the port digits is the last character of the spec, and
-`URL` drops it before the port is read. The Critic's offline Java run (§12.2) shows it: for
+space or C0 control character right after the port digits is the last character of the spec, and
+`URL` drops it before the port is read. Round 4: only those characters. A trailing NBSP or DEL is above
+U+0020, and Java fails it (`Error at index 4`, Critic run). The Critic's offline Java run (§12.2) shows it: for
 `:8443` followed by a tab, LF, CR, space or U+0001, Java sends the request to port 8443, and looks up
 the SAS key with that character kept in the host text. Only a character between or before the digits
 reaches `parseInt`: `:84\t43` and `:84\n43` fail with `MalformedURLException: Error at index 2`, and
@@ -158,8 +162,10 @@ reaches `parseInt`: `:84\t43` and `:84\n43` fail with `MalformedURLException: Er
 | `<h>:8443` + tab, LF, CR, space or U+0001 | `<h>:8443` + that character | `URL` trims the character (§2.5); IP style; port 8443 (Critic run) |
 | `<h>:84\t43`, `<h>:84\n43`, `<h>:\t8443` | the raw text | `IllegalArgumentException` at client build (Critic run, §2.5) |
 | `<h>:abc` | `<h>:abc` (looked up before the endpoint) | `IllegalArgumentException` at client build, from the blob builder (§2.4) |
-| `<h>` + tab + `:8443` | the raw text | `IllegalArgumentException`: "Illegal character found in host: control char (code=9)" (Critic run) |
-| `[::1]:8443` | `[::1]:8443` | IP style, `https://[::1]:8443/` |
+| `<h>:` + tab | `<h>:` + tab | `URL` trims the tab; port -1, not IP style; port 443 (Critic run, round 4) |
+| `<h>:8443` + NBSP or DEL | the raw text | `IllegalArgumentException` at client build, `Error at index 4` (Critic run, round 4) |
+| `<h>` + tab + `:8443` | the raw text | `IllegalArgumentException("The Azure Storage Blob endpoint url is malformed.")`; its `MalformedURLException` cause says "Illegal character found in host: control char (code=9)" (Critic run) |
+| `[::1]:8443` | `[::1]:8443` | the client builds (`fs url: https://[::1]:8443//myfs`), but every request fails before it is sent: `getProperties` and `delete` with `NumberFormatException: For input string: ":1]:8443"` in azure-core `UrlBuilder.with`, `listPaths` in `StorageImplUtils.sendRequest` (Critic run, round 4) |
 | any of the four schemes | the same | the same: no class reads the scheme (AZDLS-HTTPS-ENDPOINT-1 §2.3) |
 
 The IP-style account name `""` does not change the request path (§2.4, `RestProxyBase`). The shared key
@@ -197,17 +203,21 @@ unit 12. The decisions below apply that ruling to each case.
 7. **Fail closed** (corrected in round 3). The fork now checks that the raw port text is ASCII digits
    only and fails `DataInvalid` ("Port has a character that is not an ASCII digit") otherwise. `url`
    rejects some other shapes first ("Failed to parse url"), as before. Two groups:
-   - **Java fails too.** `:abc`; and a tab or line break between or before the digits (`:84\t43`,
-     `:84\n43`, `:\t8443`). `url` removes the tab or line break and reads 8443; Java's `parseInt`
-     fails (§2.5). The fork's digit check is new for these.
+   - **Java fails too.** `:abc`; a tab or line break between or before the digits (`:84\t43`,
+     `:84\n43`, `:\t8443`); a trailing NBSP or DEL; and an IPv6 literal (decision 8). `url` removes
+     the tab or line break and reads 8443; Java's `parseInt` fails (§2.5). The fork's digit check is new
+     for these.
    - **Java accepts; the fork fails closed (named divergence).** `:+443`, `:-1`, ports above 65535,
-     and a port followed by whitespace or a C0 control character (`:8443` plus a tab, LF, CR, space or
-     U+0001). Java trims that last character, connects to 8443 and keys the SAS token on the host text
-     with the character. For a tab, LF or CR, `url` also reads 8443, so Java and `url` agree on the
-     port, and only the fork's digit check refuses it. A space or U+0001 fails inside `url`. Round 1 said
-     Java fails on all of these; that was wrong for a trailing character.
+     and a port followed by a space or a C0 control character (`:8443` plus a tab, LF, CR, space or
+     U+0001), also when the port is empty (`<h>:` plus a tab: Java goes to 443 with the key `<h>:` plus
+     the tab). Java trims that last character, connects to the port and keys the SAS token on the host
+     text with the character. For a tab, LF or CR, `url` also reads the same port, so Java and `url`
+     agree, and only the fork's digit check refuses it. A space or U+0001 fails inside `url`. Round 1
+     said Java fails on all of these; that was wrong for a trailing character. Round 3 said "whitespace";
+     round 4 narrows it to a space or a C0 control character.
 8. **IPv6 literal.** Unchanged: `[::1]` has no `.`, so `parse_azure_storage_endpoint` fails with
-   "No account name" before the port is read. Java accepts it (§2.6). Recorded in §9.
+   "No account name" before the port is read. Corrected in round 4: Java builds the client, but every
+   request fails before it is sent (§2.6). So both refuse it; there is no divergence to name.
 9. **Each scheme.** All four take the same port rules. The endpoint stays `https` and `.dfs.` for all
    four (#394); the SAS host keeps `.blob.` for `wasb[s]` (#393).
 10. **Global-token pin: never a location with a port.** Java has no global token. Its nearest rule is
@@ -281,6 +291,10 @@ from properties exactly as `error_text_tests` does (`azdls_config_parse` plus
 - **The production path.** `create_operator` fills the cache; `route_cached_operators` puts the
   forwarder under every cached operator; then each location goes through `Storage::metadata`.
 - **What this does not cover.** TLS. The forwarder strips it. §5.2 covers it in scratch.
+- **Host guard (round 4).** `plain_http_client` sends a request only when its host is one of the hosts
+  it resolves to the listener, or a loopback IP address. Any other host fails at once with a permanent
+  error that starts `the test HTTP client refuses host`, so it is never looked up in DNS and never
+  retried. `stat_each` fails on that error with its text. §13 has the proof.
 
 ### 5.2 TLS on a non-443 port (scratch probe, not committed)
 
@@ -309,8 +323,8 @@ committed (scripts `unit13/tls-probe.sh`, `unit13/probe-test.rs`).
 |---|---|
 | `test_location_port_reaches_the_endpoint_and_the_sas_host_for_every_scheme` | for `abfss`, `abfs`, `wasbs`, `wasb` with `:8443`: request line exactly `HEAD https://myaccount.dfs.core.windows.net:8443/myfs/a.parquet?action=getStatus&sv=2024-01-01&sig=port-token HTTP/1.1`, from the `<account>.<dfs or blob>.core.windows.net:8443` key, not the portless key |
 | `test_location_port_text_is_kept_as_written` | portless, `:443`, `:08443` and `:` each get their own key and endpoint text (`:443` and `:08443` kept; `:` gives no port); 4 cache entries |
-| `test_location_port_that_java_also_rejects_is_data_invalid` (round 3; was half of the round-1 `…_that_java_and_the_url_crate_read_differently_…`) | `:84\t43`, `:84\n43` and `:\t8443` fail the digit check (new); `:abc` stays `DataInvalid` in `url` |
-| `test_location_port_that_java_accepts_is_data_invalid_in_the_fork` (round 3; the other half) | named divergence, decision 7: `:8443` plus a tab, LF or CR fails the digit check (new); `:8443` plus a space or U+0001, `:+443`, `:-1`, `:65536`, `:99999` fail in `url`; `[::1]:8443` fails "No account name" |
+| `test_location_port_that_java_also_rejects_is_data_invalid` (round 3; was half of the round-1 `…_that_java_and_the_url_crate_read_differently_…`) | `:84\t43`, `:84\n43` and `:\t8443` fail the digit check (new); `:abc`, `:8443` plus NBSP and `:8443` plus DEL stay `DataInvalid` in `url`; `[::1]:8443` fails "No account name" (round 4 moves the last three rows here) |
+| `test_location_port_that_java_accepts_is_data_invalid_in_the_fork` (round 3; the other half) | named divergence, decision 7: `:8443` plus a tab, LF or CR, and `:` plus a tab (round 4), fail the digit check (new); `:8443` plus a space or U+0001, `:+443`, `:-1`, `:65536`, `:99999` fail in `url` |
 | `test_location_port_error_redacts_the_location` (round 3) | the digit-check message for `abfss://fs:pw-secret@…:84\t43/a?sig=sig-secret#frag-secret` holds none of the three secrets, in `{}` or `{:?}` |
 | `test_location_port_routes_the_request_to_that_port_with_its_sas_token` | wire: the port listener gets `sig=port-token`; the decoy gets the portless location with `sig=portless-token` |
 | `test_portless_sas_token_is_not_sent_to_a_location_with_a_port` | wire: the port listener gets no `sig`, and the head carries `Authorization: SharedKey myaccount:`; the decoy gets the portless token for the portless location |
@@ -438,8 +452,9 @@ parses ports leniently, and are not counted as coverage of this unit's code.
 ## 7. Gates
 
 One `&&` chain, each step unpiped, run on the staged tree (`unit13/scripts/gates.sh` in round 1,
-`unit13/r2/gates.sh` in round 2, `unit13/r3/gates.sh` in round 3). The table is round 3; rounds 1 and 2
-also passed every gate, with 186 and 111, then 189 and 114 tests.
+`unit13/r2/gates.sh` in round 2, `unit13/r3/gates.sh` in round 3, `unit13/r4/gates.sh` in round 4).
+The table is rounds 3 and 4, which gave the same numbers; rounds 1 and 2 also passed every gate, with
+186 and 111, then 189 and 114 tests.
 
 | Gate | Exit |
 |---|---|
@@ -457,8 +472,8 @@ also passed every gate, with 186 and 111, then 189 and 114 tests.
 with `--disable-fetch` on the local advisory database, because the unit allows no network but Maven
 Central. All cargo commands ran with `CARGO_NET_OFFLINE=true`, `taskset -c 16-31`, `-j8` (or
 `CARGO_BUILD_JOBS=8`), `CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never`, and a scratch `CARGO_TARGET_DIR`
-(`unit13/tgt-ws`, `unit13/r2/tgt-ws` and `unit13/r3/tgt-ws` for the worktree, `unit13/tgt-old` and
-`unit13/r2/tgt-old` for the old trees). After this section was written,
+(`unit13/tgt-ws`, `unit13/r2/tgt-ws`, `unit13/r3/tgt-ws` and `unit13/r4/tgt-ws` for the worktree,
+`unit13/tgt-old` and `unit13/r2/tgt-old` for the old trees). After this section was written,
 `typos`, `make check-matrix-anchors`, `make check-agent-artifacts`, `make check-comment-blocks` and
 `git diff --check 529b6c1bd` ran again, in the commit's own `&&` chain.
 
@@ -493,12 +508,13 @@ No public API changes. `AzureStoragePath` is `pub(crate)`.
 ## 9. Found, not fixed
 
 - **(R131) Ports Java accepts and the fork rejects.** `:+443`, `:-1`, ports above 65535, and a port
-  followed by whitespace or a C0 control character (`:8443` plus a tab, LF, CR, space or U+0001) fail
-  `DataInvalid` in the fork. Java reads `+443` as 443 and `-1` as no port, builds a client for `99999`
-  that cannot connect, and trims a trailing whitespace or control character, connects to 8443, and keys
-  the SAS token on the host text with that character (§2.5, §2.6, round-3 correction). Fail-closed by
-  the ruling (decision 7). For the trailing tab, LF and CR, `url` and Java agree on 8443; only the fork's
-  digit check refuses them.
+  followed by a space or a C0 control character (`:8443` plus a tab, LF, CR, space or U+0001, and the
+  empty port `:` plus a tab) fail `DataInvalid` in the fork. Java reads `+443` as 443 and `-1` as no
+  port, builds a client for `99999` that cannot connect, and trims a trailing space or C0 control
+  character, connects to the port (443 for the empty port), and keys the SAS token on the host text with
+  that character (§2.5, §2.6, corrected in rounds 3 and 4). Fail-closed by the ruling (decision 7). For a
+  trailing tab, LF or CR, `url` and Java agree on the port; only the fork's digit check refuses it. A
+  trailing NBSP or DEL fails in both.
 - **(R131) A tab before the port's `:` (residue (b)).** `abfss://myfs@myaccount.dfs.core.windows.net\t:8443/a`
   resolves in the fork: `url` removes the tab, the endpoint gets `:8443` and the SAS key is
   `myaccount.dfs.core.windows.net:8443`. Java fails it ("Illegal character found in host: control char
@@ -508,8 +524,9 @@ No public API changes. `AzureStoragePath` is `pub(crate)`.
   blob client, whose endpoint the builder rewrites to `.blob.` (§2.4, offsets 9-24; §2.6). The fork
   sends every request to `.dfs.`. The account, the port and the token are the same either way, so
   nothing leaks. The AZDLS-SAS-TOKEN-SCOPE-1 ledger §8 now carries a dated correction line.
-- **(R131) IPv6 literals.** `abfss://fs@[::1]:8443/a` fails "No account name" in the fork. Java builds
-  an IP-style client for it. Older than this unit.
+- **IPv6 literals (corrected in round 4).** `abfss://fs@[::1]:8443/a` fails "No account name" in the
+  fork, which is older than this unit. Java builds an IP-style client for it, but every request fails
+  before it is sent (§2.6). So both refuse it, and R131 no longer lists it as a divergence.
 - **(R131) Several `@`.** Unchanged: Java's host is the text after the first `@`, the fork's after the
   last. The port comes from the fork's host, so the divergence now also covers the port text.
 - **Host header for an explicit default port.** reqwest drops `:443` from the `Host` header of an
@@ -544,7 +561,7 @@ No public API changes. `AzureStoragePath` is `pub(crate)`.
 - The wire tests strip TLS in the forwarder; TLS on a non-443 port is shown only by the scratch probe
   (§5.2) and the Critic's two-server probe. The Critic accepted this (S4-6).
 - Decision 7 refuses shapes Java accepts (§9). The ruling keeps that fail-closed; a later unit could
-  trim a trailing whitespace or control character as Java's `URL` does.
+  trim a trailing space or C0 control character as Java's `URL` does.
 
 ## 11. Round 2: the coordinator's ruling on decision 11
 
@@ -656,3 +673,67 @@ local token listener each, so C7 ends at the local bearer token, not at IMDS (10
   incomplete, because Java's stat goes to the `.blob.` host.
 - S4-6 (accepted, no change): TLS on a non-443 port stays shown by the scratch probes only; a committed
   TLS test would need a dev-dependency.
+
+## 13. Round 4: the Critic's re-review of `b7a84f13c`
+
+The Critic converged on `b7a84f13c`. It killed C3, C7 (and C7a, C7b, C7c), C11, C20 and C22 with
+population 192 under `unshare -rn`, and confirmed that round 3 changed no production code. Its new Java
+evidence is in scratch `u13critic/r3/logs/` (`java-ipv6-probe.txt`, `java-port-probe-r3.txt`). Round 4
+changes records and test code only. No production code changes.
+
+### 13.1 Records
+
+- **S3, IPv6.** Java builds the client for `abfss://myfs@[::1]:8443/a.parquet`, but every request fails
+  before it is sent (§2.6). Decision 8, §2.6, §9 and R131 are corrected, and IPv6 leaves R131's "Java
+  accepts" list. The `[::1]:8443` row moves to `test_location_port_that_java_also_rejects_is_data_invalid`.
+- **S4-1, "whitespace" was too wide.** Java's `URL` trims only characters at or below U+0020. A trailing
+  NBSP or DEL fails in Java (`Error at index 4`) and in the fork. Decision 7, §2.5, §9 and R131 now say "a
+  space or a C0 control character". The empty-port form joins the divergence: for `<h>:` plus a tab, Java
+  goes to 443 with the key `<h>:` plus the tab, and the fork fails `DataInvalid`. New test rows: `:` plus a
+  tab (accept group), `:8443` plus NBSP and `:8443` plus DEL (Java-also-rejects group).
+- **S4-2.** The §2.6 row for a tab before `:8443` now names the thrown exception,
+  `IllegalArgumentException("The Azure Storage Blob endpoint url is malformed.")`, and gives
+  "Illegal character found in host: control char (code=9)" as its `MalformedURLException` cause.
+
+### 13.2 S4-3: the test HTTP client cannot leave the box
+
+The Critic's mutant H1 sends the `wasb[s]` endpoint to the `.blob.` host. On `b7a84f13c` it went red (5 of
+192), but `plain_http_client` resolves only the hosts it names, so reqwest asked DNS for the `.blob.`
+host: the Critic's `strace` showed 48 connects to `127.0.0.53:53` and 2 to the nscd socket. Outside a
+network namespace that lookup leaves the box, and a signed request to a real Azure host could follow. The
+pattern is older than this unit.
+
+The fix is in `plain_http_client`, which every Azure, S3, GCS and OSS wire test shares:
+
+- a `HostGuardedClient` wraps the reqwest client. It refuses any host that is not in the client's
+  resolve list and is not a loopback IP address, with the permanent error above (no retry, no DNS);
+- the reqwest client follows no redirect, so a listener cannot send it elsewhere;
+- the recorders (`RequestRecorder`, the properties tests' `RecordingFetcher`, and `RequestForwarder`
+  without a client) send nothing, so they need no guard. `RequestForwarder` with a client sends through
+  `plain_http_client`, so the guard covers it.
+
+The S3, GCS and OSS wire tests call `plain_http_client(&[], listener)` with a `127.0.0.1` endpoint, which
+is why loopback addresses pass. All 192 tests stay green.
+
+**Proof** (`unit13/r4/h1_strace.py`). The test binary ran under `strace -f -qq -e trace=connect`, in
+scratch target directory `unit13/r4/tgt-ws`, with `CARGO_NET_OFFLINE=true`:
+
+| Run | Build | Result | `connect` calls | Addresses |
+|---|---|---|---|---|
+| baseline (round-4 code) | the binary of the green run | 192 passed | 135 | `127.0.0.1` only; no `AF_UNIX`, no port 53 |
+| H1 (the Critic's anchor, applied alone) | `Compiling iceberg-storage-opendal v0.9.1 (…/iceberg-rust-ws/crates/storage/opendal)` | **5 red out of 192** | 132, all `AF_INET` | `127.0.0.1` only; no `AF_UNIX`, no port 53 |
+| restore | `Compiling iceberg-storage-opendal …` again; `azdls.rs` md5 matches | 192 passed | 135 | `127.0.0.1` only |
+
+H1's red tests: `test_location_port_keeps_the_shared_key_account_of_its_portless_twin`,
+`test_location_port_reaches_the_endpoint_and_the_sas_host_for_every_scheme`,
+`test_location_endpoint_uses_https_for_every_scheme`, `test_per_host_sas_token_for_wasb_uses_the_blob_host_key`,
+`test_azure_storage_path_endpoint`. The wire test fails on the guard, with its row named:
+
+```
+"wasbs://myfs@myaccount.blob.core.chinacloudapi.cn:38003/a.parquet": Unexpected => Failure in doing io
+operation, source: Unexpected (persistent) at stat, context: { service: azdls, path: a.parquet } => the
+test HTTP client refuses host "myaccount.blob.core.chinacloudapi.cn"; it routes only
+["myaccount.dfs.core.chinacloudapi.cn"] and loopback addresses
+```
+
+`strace` was available. `unshare` was not needed: the trace shows no non-loopback connect and no DNS.

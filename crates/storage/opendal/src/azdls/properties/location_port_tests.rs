@@ -26,7 +26,9 @@ use opendal::{Buffer, Operator};
 
 use super::{AzureSasTokens, azdls_config_parse, config_for_location};
 use crate::azdls::{AzureStoragePath, AzureStorageScheme};
-use crate::utils::wire_test_support::{WireListener, plain_http_client, route_cached_operators};
+use crate::utils::wire_test_support::{
+    REFUSED_TEST_HOST, WireListener, plain_http_client, route_cached_operators,
+};
 use crate::{OpenDalStorage, OperatorCache};
 
 const ACCOUNT_HOST: &str = "myaccount.dfs.core.windows.net";
@@ -158,7 +160,13 @@ fn route_locations(
 async fn stat_each(storage: &OpenDalStorage, locations: &[&str]) {
     for location in locations {
         let result = storage.metadata(location).await.map(|_| ());
-        assert!(result.is_err(), "no listener has {location:?}: {result:?}");
+        let Err(error) = result else {
+            panic!("no listener answers {location:?} with an object");
+        };
+        assert!(
+            !error.to_string().contains(REFUSED_TEST_HOST),
+            "{location:?}: {error}"
+        );
     }
 }
 
@@ -285,12 +293,15 @@ fn test_location_port_that_java_also_rejects_is_data_invalid() {
         (":84\n43", NOT_A_DIGIT),
         (":\t8443", NOT_A_DIGIT),
         (":abc", URL_PARSE_FAILURE),
+        (":8443\u{a0}", URL_PARSE_FAILURE),
+        (":8443\u{7f}", URL_PARSE_FAILURE),
     ] {
         assert_location_port_is_data_invalid(
             &location_with(authority_suffix, "a.parquet"),
             message,
         );
     }
+    assert_location_port_is_data_invalid("abfss://myfs@[::1]:8443/a.parquet", "No account name");
 }
 
 #[test]
@@ -301,6 +312,7 @@ fn test_location_port_that_java_accepts_is_data_invalid_in_the_fork() {
         (":8443\r", NOT_A_DIGIT),
         (":8443 ", URL_PARSE_FAILURE),
         (":8443\u{1}", URL_PARSE_FAILURE),
+        (":\t", NOT_A_DIGIT),
         (":+443", URL_PARSE_FAILURE),
         (":-1", URL_PARSE_FAILURE),
         (":65536", URL_PARSE_FAILURE),
@@ -311,7 +323,6 @@ fn test_location_port_that_java_accepts_is_data_invalid_in_the_fork() {
             message,
         );
     }
-    assert_location_port_is_data_invalid("abfss://myfs@[::1]:8443/a.parquet", "No account name");
 }
 
 #[test]
