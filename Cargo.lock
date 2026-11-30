@@ -3655,6 +3655,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "cfg-if",
+ "http",
  "iceberg",
  "iceberg_test_utils",
  "opendal",
