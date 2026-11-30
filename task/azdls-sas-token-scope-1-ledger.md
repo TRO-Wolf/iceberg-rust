@@ -247,8 +247,14 @@ the private fields of `AzureStoragePath`.
    2. else the global token, when pinned: `adls.account-name` equals the location's account, and the
       suffix is `core.windows.net` or the config has an endpoint;
    3. else no SAS, when there is no global token or it is empty;
-   4. else `DataInvalid`. The message names the host and says to set `adls.sas-token.<host>` or
-      `adls.account-name`. It never contains the token.
+   4. else `DataInvalid`. The message starts `adls.sas-token is not used for <host>.` and never
+      contains the token. Its advice depends on the case (round 2, §9.1):
+      - a configured endpoint: the global token needs `adls.account-name`, and per-host keys do not
+        apply;
+      - an endpoint suffix other than `core.windows.net`: set `adls.sas-token.<host>`;
+      - a `core.windows.net` host and no account: set `adls.sas-token.<host>`, or set
+        `adls.account-name` to the location's account. The message also says that
+        `adls.account-name` limits the storage to that one account.
 4. **`azdls_config_build`** now takes the map and starts from `config_for_location(...)` in place of
    `config.clone()`. It is the only operator build, and every caller goes through it.
 5. **`azdls_storage(configured_scheme, storage_config)`** builds the `OpenDalStorage::Azdls` value from
@@ -340,6 +346,12 @@ cached. Every later request for that location fails the same way.
 2. `adls.sas-token.<host>` keys now take effect, including keys a REST catalog vends (row R160 overlays
    them onto the FileIO properties). A per-host token wins over the global token.
 3. An empty `adls.sas-token` counts as absent (§3.3).
+4. **Migration trap.** `adls.account-name` limits the storage to that one account:
+   `match_path_with_config` rejects every location for another account (`Account name mismatch`),
+   before any SAS choice. So a user who sets `adls.account-name` to pin the global token also loses
+   every other account, including accounts with their own `adls.sas-token.<host>`. A storage that
+   reads several accounts must use per-host tokens and leave `adls.account-name` unset. The error
+   message says this when it offers `adls.account-name` (round 2, §9.1).
 
 ## 5. Evidence
 
@@ -364,7 +376,8 @@ request itself:
 The proxy thread accepts with a 20-second deadline, so a missing request fails the test and does not
 hang it. Tests use `abfs` and `wasb` locations, whose endpoints are `http`, so the query is visible.
 The SAS choice does not depend on the scheme, except `dfs` versus `blob` in the host, which
-`test_per_host_sas_token_for_wasb_uses_the_blob_host_key` covers. Only the fail-closed tests use
+`test_per_host_sas_token_for_wasb_uses_the_blob_host_key` covers. Since round 2 that test also asserts
+the request goes to `myaccount.dfs.core.windows.net`, which is parity (§8). Only the fail-closed tests use
 `abfss`; they assert the error from `create_operator`, before any request.
 
 A one-off probe printed the recorded heads and was then removed (§5.3).
@@ -375,11 +388,12 @@ The new tests are in `azdls/properties.rs` `mod tests`.
 
 | Test | Risk pinned | On `b2c8a8155` |
 |---|---|---|
-| `test_global_sas_token_without_account_name_fails_closed_for_any_host` | no account: `victim.dfs.attacker.invalid` and `otheraccount.dfs.core.windows.net` must fail closed | **red**: `create_operator` returned an operator, endpoint `https://victim.dfs.attacker.invalid` |
-| `test_global_sas_token_with_account_name_fails_closed_off_the_public_cloud` | account set: `core.chinacloudapi.cn`, `attacker.invalid`, `notcore.windows.net` must fail closed | **red**: operator with endpoint `https://myaccount.dfs.core.chinacloudapi.cn` |
+| `test_global_sas_token_without_account_name_fails_closed_for_any_host` | no account: `victim.dfs.attacker.invalid` and `otheraccount.dfs.core.windows.net` must fail closed; since round 2 also the advice for each case | **red**: `create_operator` returned an operator, endpoint `https://victim.dfs.attacker.invalid` |
+| `test_global_sas_token_with_account_name_fails_closed_off_the_public_cloud` | account set: `core.chinacloudapi.cn`, `attacker.invalid`, `notcore.windows.net` must fail closed, with per-host advice only (round 2) | **red**: operator with endpoint `https://myaccount.dfs.core.chinacloudapi.cn` |
 | `test_global_sas_token_reaches_the_pinned_public_cloud_account` | the pinned global token still works | green by design (unchanged behaviour) |
 | `test_per_host_sas_token_is_sent_to_its_host` | `adls.sas-token.<host>` goes to its own host, public and sovereign | **red**: request had no `sig=` (shared key) |
-| `test_per_host_sas_token_for_wasb_uses_the_blob_host_key` | `wasb` looks up the `.blob.` host, not `.dfs.` | **red**: request had no `sig=` |
+| `test_per_host_sas_token_for_wasb_uses_the_blob_host_key` | `wasb` looks up the `.blob.` host, not `.dfs.`; since round 2 also that the request goes to the `.dfs.` host | **red**: request had no `sig=` |
+| `test_per_host_sas_token_value_is_sent_unchanged` (round 2) | the per-host value reaches the wire byte for byte (`%3A`, `%2B`, `+`, `/`, `%3D`) | **red** (§9.2) |
 | `test_per_host_sas_token_is_not_sent_to_another_host` | keys for another host, the account only, the host without its service, or another case never match | green by design (old code read no per-host key) |
 | `test_per_host_sas_token_takes_precedence_over_the_global_token` | per-host wins over a pinned global token | **red**: `…&sig=global-token` |
 | `test_per_host_sas_token_is_used_where_the_global_token_is_not_pinned` | per-host is chosen before the pin check | **red**: `HEAD http://otheraccount.dfs.core.windows.net/…&sig=global-token` |
@@ -388,7 +402,8 @@ The new tests are in `azdls/properties.rs` `mod tests`.
 | `test_empty_global_sas_token_counts_as_absent` | an empty global token is no token | **red**: `expected the shared key credential: HEAD http://otheraccount…?action=getStatus& HTTP/1.1` |
 | `test_factory_storage_debug_names_sas_token_hosts_and_redacts_the_tokens` | the real factory wires the per-host map; `Debug` shows the host, never a token | **red** on the host assertion; the two no-secret assertions passed on old code too |
 | `test_per_host_sas_token_is_not_sent_to_a_configured_endpoint` | host B's token never goes to configured endpoint A | not runnable on old code (needs the new field) |
-| `test_global_sas_token_with_configured_endpoint_needs_only_the_account_pin` | with a configured endpoint the global token needs the account pin, not the suffix | not runnable on old code (needs the new field) |
+| `test_global_sas_token_with_configured_endpoint_needs_only_the_account_pin` | with a configured endpoint the global token needs the account pin, not the suffix; since round 2 also the configured-endpoint advice | not runnable on old code (needs the new field) |
+| `test_per_host_sas_token_value_reaches_the_operator_config_unchanged` (round 2) | a value with surrounding spaces and tabs reaches the operator config untrimmed | not runnable on old code (`config_for_location` is new) |
 | `test_location_host_is_the_raw_authority_host_for_every_scheme` | `host()` equals the url host and Java's host, case kept, all four schemes | not runnable on old code (`host()` is new) |
 
 `test_azdls_config_parse` moved from `azdls.rs` unchanged. A byte comparison against the block cut from
@@ -535,33 +550,142 @@ stop at a local proxy that records the request and answers `404`.
 
 ## 8. Found, not fixed
 
-Named in row R131 unless marked otherwise.
+Items marked **(R131)** are named in row R131. The others are recorded here only.
 
-- **(d) per-host connection strings.** Java reads `adls.connection-string.<host>` and uses it as that
-  host's endpoint (§2.3, offsets 149-180). The fork still rejects the global `adls.connection-string`
-  with `FeatureUnsupported`, and ignores the per-host keys.
-- **Parity-shared exposure.** Java sends the shared key (`adls.auth.shared-key.account.*`), `adls.token`,
-  and the default or provider bearer credential to any host a location names (§2.3, offsets 51-154).
-  The fork does the same with `adls.account-key` and with the reqsign client-secret, workload-identity
-  and IMDS bearer tokens. This unit scopes only SAS tokens.
-- **(e) the port, for the SAS key too.** Java's lookup host keeps `:port` (§2.5). The fork's host and
-  endpoint drop it. So:
+- **(R131) (d) per-host connection strings.** Java reads `adls.connection-string.<host>` and uses it as
+  that host's endpoint (§2.3, offsets 149-180). The fork still rejects the global
+  `adls.connection-string` with `FeatureUnsupported`, and ignores the per-host keys.
+- **(R131) Parity-shared exposure.** Java sends the shared key (`adls.auth.shared-key.account.*`),
+  `adls.token`, and the default or provider bearer credential to any host a location names (§2.3,
+  offsets 51-154). The fork does the same with `adls.account-key` and with the reqsign client-secret,
+  workload-identity and IMDS bearer tokens. This unit scopes only SAS tokens.
+- **(R131) SAS tokens in error text (Critic S3-1, round 2).** When a request fails to send (a transport
+  error), the fork's error text holds the full request URL, with the SAS `sig`. Two places put it there:
+  - OpenDAL 0.55 `raw/http_util/client.rs:194` adds the context `url = <full URI>` on a send failure;
+  - the wrapped reqwest error prints `error sending request for url (<full URI>)`.
+
+  `from_opendal_error` keeps both. OpenDAL removes `sig` only on the Azure error-response path
+  (`raw/azure.rs:289`, `censor_sas_uri`). The Critic's probe (`unit9-critic/probe-error-leak.log`)
+  printed `context: { url: http://myaccount.dfs.core.windows.net/myfs/a.parquet?action=getStatus&sv=2024-01-01&sig=…`
+  and `error sending request for url (…&sig=…)` from a per-host token. The Critic reports that Java's
+  Azure SDK redacts `sig`, so this is not shared with Java. The leak predates this unit and applies to
+  the global token too, but this unit makes per-host and vended tokens live. Not fixed here: it needs
+  an OpenDAL change or an error rewrite in the fork.
+- **(R131) (e) the port, for the SAS key too.** Java's lookup host keeps `:port` (§2.5). The fork's host
+  and endpoint drop it. So:
   - a key `adls.sas-token.<host>:<port>` never matches in the fork (no SAS; fail-safe);
   - a portless key matches a location with a port, where Java would not.
 
   The token still goes only to the host its key names, because the fork's endpoint drops the port too.
-- **Authority parsing (same family as residue (b)).** For `abfss://a@b@host/x` Java's host is `b`, and
-  the fork's is `host` (`url` takes the last `@`). The fork's token for `host` still goes only to
-  `host`, but the key differs from Java's. Not tested.
-- **Vended refresh (row R160).** Java skips the static credential chain when
+- **(R131) Several `@` in the authority (same family as residue (b)).** For `abfss://a@b@host/x` Java's
+  host is `b` (`split("@", -1)`, then `parts[1]`, §2.5), and the fork's is `host` (`url` takes the last
+  `@`). The fork's token for `host` still goes only to `host`, but the key differs from Java's. Not
+  tested.
+- **(R131, through row R160) Vended refresh.** Java skips the static credential chain when
   `adls.refresh-credentials-enabled` (default true) and `adls.refresh-credentials-endpoint` are set. It
   then fetches the SAS per host, and 1.11.0+ uses the static `adls.sas-token.<host>` until 5 minutes
   before `adls.sas-token-expires-at-ms.<host>`. The fork reads neither refresh key. A static per-host
-  token never refreshes, and the fork ignores the expiry.
+  token never refreshes, and the fork ignores the expiry. Row R160 owns this residue.
+- **`#[serde(default)]` on `sas_tokens_by_host` is unpinned (Critic S4(a)).** A committed test needs a
+  serde format, which needs a `serde_json` dev-dependency, which is a `Cargo.toml` change and
+  owner-gated. The scratch probe (§5.4) shows the default works today. The Critic's mutant X3, which
+  removes the attribute, survives 0 red out of 93.
 - **Exact suffix match.** `core.windows.net` must match exactly, case included. An uppercase suffix or
   a trailing dot fails closed, which is the safe direction.
 - **Not examined.** Non-ASCII hosts: `url` may percent-encode an opaque host where Java keeps the raw
-  text, so such a key may not match (fail-safe). Also, the `wasb[s]` endpoint is still
-  `<account>.dfs.<suffix>` (AZDLS-OPERATOR-CACHE-KEY-1 §6). The `.blob.` key's token therefore goes to
-  the same account's `dfs` endpoint.
+  text, so such a key may not match (fail-safe).
 - **Shared `target/` with a scratch export (lesson candidate, not filed).** See §5.3.
+
+**Corrected in round 2: `wasb[s]` is parity, not a gap.** Round 1 listed the `wasb[s]` endpoint
+(`<account>.dfs.<suffix>`) under "not examined", because the `.blob.` key's token goes to the `.dfs.`
+endpoint. The Critic decoded `azure-storage-file-datalake` 12.24.1
+(`unit9-critic/sdk-DLFSCB.txt`). `DataLakeFileSystemClientBuilder.endpoint(String)` calls
+`DataLakeImplUtils.endpointToDesiredEndpoint(endpoint, "dfs", "blob")` (offsets 0-8), which turns a
+`.blob.` endpoint into `.dfs.`. So Java also sends the `.blob.`-keyed token to the `.dfs.` host. The
+fork matches. `test_per_host_sas_token_for_wasb_uses_the_blob_host_key` now asserts the `.dfs.`
+destination.
+
+## 9. Round 2: Critic follow-ups
+
+The independent Critic converged on `b6f08b92c` with no S1 or S2, and accepted departures A, B and C
+(§3.3). Round 2 is a new commit. It applies the Critic's S3 and S4 items.
+
+### 9.1 Changes
+
+| Item | Change |
+|---|---|
+| S3-1 | Recorded only: SAS `sig` in transport-error text (§8, row R131). |
+| S3-2 | The several-`@` divergence is now in the R131 sentence (§8). |
+| S3-3, S4(d) | The fail-closed message is now accurate for each case where it can fire (§3, step 3.4). The migration trap is in §4.2 and in R131. |
+| S4(b) | Two tests pin that a per-host value is never rewritten (§9.2). |
+| S4(c) | `wasb[s]` corrected to parity, with the Critic's SDK evidence (§8). The `wasb` test now asserts the `.dfs.` destination. |
+| S4(e), S4(f) | R131 names departures A and B in one sentence. The earlier (d) clause is marked "SAS part fixed 2026-11-30". |
+| S4(g) | `PartialEq` and `Eq` removed from `AzureSasTokens`; nothing used them. `host()` stays where it is. |
+| S4(a) | `#[serde(default)]` stays unpinned and owner-gated (§8). No dependency change. |
+
+**The message cases.** The message starts `Storage::Azdls: adls.sas-token is not used for <host>.` It can
+fire in three cases. The guard in `match_path_with_config` makes a fourth case impossible: an account
+is set, the suffix is public, and the account differs.
+
+| Case | Advice | Pinned by |
+|---|---|---|
+| endpoint set in `AzdlsConfig`, no account | `With a configured endpoint it needs adls.account-name, and adls.sas-token.<host> keys do not apply.` No `Set adls.sas-token.`, no `core.windows.net`. | `test_global_sas_token_with_configured_endpoint_needs_only_the_account_pin` |
+| no endpoint, suffix not `core.windows.net` (account set or not) | `It goes only to the adls.account-name account on core.windows.net. Set adls.sas-token.<host> for this host.` No account advice. | `…with_account_name_fails_closed_off_the_public_cloud` (3 hosts), the `attacker.invalid` row of `…without_account_name_fails_closed_for_any_host` |
+| no endpoint, `core.windows.net`, no account | `… Set adls.sas-token.<host> for this host, or set adls.account-name to <account>. adls.account-name limits this storage to that one account.` | the `otheraccount.dfs.core.windows.net` row of `…without_account_name_fails_closed_for_any_host` |
+
+### 9.2 New tests
+
+| Test | Risk pinned | On `b2c8a8155` |
+|---|---|---|
+| `test_per_host_sas_token_value_is_sent_unchanged` | the value `sv=2024-01-01&se=2026-12-01T00%3A00%3A00Z&sp=rl&sig=a%2Bb+c/d%3D` reaches the wire byte for byte, right after `?action=getStatus&` | **red**: `HEAD http://myaccount.dfs.core.windows.net/myfs/a.parquet?action=getStatus HTTP/1.1` (no SAS) |
+| `test_per_host_sas_token_value_reaches_the_operator_config_unchanged` | a value with leading and trailing spaces and tabs reaches `config_for_location`'s output untrimmed | not runnable on old code (`config_for_location` is new) |
+
+**Why two tests.** A space or a tab cannot reach the wire: it is not legal in a URI. So the trim
+mutant cannot be observed in a request, and the seam test catches it at the config the operator is
+built from. The wire test covers every rewrite that a legal URI can show. The value has no leading
+`?`, because the Java SDK may strip one; that was not decoded here.
+
+**Red on old, round 2.** The same method as §5.2, regenerated from the current test text. This time
+it used a separate target directory (`tgt-old-r2` in scratch), so the worktree's artifacts were not
+touched. The run printed `Compiling iceberg-storage-opendal … oldtree/…`. 13 new tests run on old
+code. Four need new APIs: the two configured-endpoint tests, the `host()` test and the seam test.
+
+- Population: 78 + 13 = **91**. Result: **9 red out of 91**.
+- The red set is the 8 red tests of §5.2, plus `test_per_host_sas_token_value_is_sent_unchanged`.
+- The `wasb` test fails on its `sig=blob-token` assertion. Its new destination assertion holds on old
+  code too, because the old `wasb` endpoint was also `.dfs.`.
+
+**Green on the fix:** 95 passed (93 + 2).
+
+### 9.3 Mutants, round 2
+
+The same harness as §6 (`mutate_r2.py`). Population **95**. Every restore run printed `Compiling
+iceberg-storage-opendal` with the worktree path and gave 95 passed. After the run the three source
+files matched their pre-run md5.
+
+| Mutant | Result | Red tests |
+|---|---|---|
+| X2 (Critic) per-host value trimmed in `from_props` | 1 red out of 95 (survived round 1, 0 of 93) | `…value_reaches_the_operator_config_unchanged` |
+| M1 global token sent unconditionally (spot check) | 3 red out of 95 | the three fail-closed tests |
+| M11 operator build bypasses the SAS choice (spot check) | 9 red out of 95 | the round-1 eight, plus `…value_is_sent_unchanged` |
+| M15 configured-endpoint advice dropped | 1 red out of 95 | `…with_configured_endpoint_needs_only_the_account_pin` |
+| M16 account advice offered off the public cloud | 2 red out of 95 | `…with_account_name_fails_closed_off_the_public_cloud`, `…without_account_name_fails_closed_for_any_host` |
+| M17 account advice never offered | 1 red out of 95 | `…without_account_name_fails_closed_for_any_host` |
+| M18 the error message carries the token | 3 red out of 95 | the three fail-closed tests |
+
+The Critic's X3 (`#[serde(default)]` removed) still survives; §8 records why.
+
+### 9.4 Gates, round 2
+
+| Gate | Exit |
+|---|---|
+| `cargo test -p iceberg-storage-opendal --all-features --lib` | 0 (95 passed) |
+| `cargo test -p iceberg-storage-opendal --no-default-features --features opendal-azdls --lib` | 0 (52 passed; the same 2 warnings in untouched files as §7) |
+| `cargo test -p iceberg --lib io::storage::config` | 0 (36 passed) |
+| `make check` | 0 |
+| `make check-matrix-anchors` | 0 |
+| `typos` | 0 |
+| `cargo check --workspace --no-default-features` | 0 |
+| `git diff --check` | 0 |
+
+Same CPU, job and cache settings as §7. `properties.rs` is 857 lines, under the default ceiling.

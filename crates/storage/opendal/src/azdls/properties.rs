@@ -75,7 +75,7 @@ pub(crate) fn azdls_config_parse(mut properties: HashMap<String, String>) -> Res
     Ok(config)
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct AzureSasTokens(BTreeMap<String, String>);
 
@@ -170,12 +170,35 @@ fn global_sas_token(
     Err(Error::new(
         ErrorKind::DataInvalid,
         format!(
-            "Storage::Azdls: {ADLS_SAS_TOKEN} is not sent to {host}. It goes only to the \
-             {ADLS_ACCOUNT_NAME} account on {PUBLIC_CLOUD_ENDPOINT_SUFFIX}. Set \
-             {ADLS_SAS_TOKEN_HOST_PREFIX}{host}, or set {ADLS_ACCOUNT_NAME} for a \
-             {PUBLIC_CLOUD_ENDPOINT_SUFFIX} host."
+            "Storage::Azdls: {ADLS_SAS_TOKEN} is not used for {host}. {}",
+            unpinned_global_sas_token_advice(config, path, host)
         ),
     ))
+}
+
+fn unpinned_global_sas_token_advice(
+    config: &AzdlsConfig,
+    path: &AzureStoragePath,
+    host: &str,
+) -> String {
+    if config.endpoint.is_some() {
+        return format!(
+            "With a configured endpoint it needs {ADLS_ACCOUNT_NAME}, and \
+             {ADLS_SAS_TOKEN_HOST_PREFIX}<host> keys do not apply."
+        );
+    }
+    if path.endpoint_suffix != PUBLIC_CLOUD_ENDPOINT_SUFFIX {
+        return format!(
+            "It goes only to the {ADLS_ACCOUNT_NAME} account on {PUBLIC_CLOUD_ENDPOINT_SUFFIX}. \
+             Set {ADLS_SAS_TOKEN_HOST_PREFIX}{host} for this host."
+        );
+    }
+    format!(
+        "It goes only to the {ADLS_ACCOUNT_NAME} account. Set \
+         {ADLS_SAS_TOKEN_HOST_PREFIX}{host} for this host, or set {ADLS_ACCOUNT_NAME} to {}. \
+         {ADLS_ACCOUNT_NAME} limits this storage to that one account.",
+        path.account_name
+    )
 }
 
 #[cfg(test)]
@@ -193,7 +216,7 @@ mod tests {
     use opendal::raw::HttpClient;
     use opendal::services::AzdlsConfig;
 
-    use super::{AzureSasTokens, azdls_config_parse, azdls_storage};
+    use super::{AzureSasTokens, azdls_config_parse, azdls_storage, config_for_location};
     use crate::azdls::{AzureStoragePath, AzureStorageScheme};
     use crate::{OpenDalStorage, OpenDalStorageFactory, OperatorCache};
 
@@ -354,22 +377,34 @@ mod tests {
         );
     }
 
-    fn assert_global_token_fails_closed(storage: &OpenDalStorage, location: &str, host: &str) {
+    fn global_token_failure_message(
+        storage: &OpenDalStorage,
+        location: &str,
+        host: &str,
+    ) -> String {
         let error = storage
             .create_operator(&location)
             .expect_err("the global SAS token must not reach an unpinned host");
         assert_eq!(error.kind(), ErrorKind::DataInvalid, "{location:?}");
-        let message = error.message();
+        let message = error.message().to_string();
         assert!(
-            message.contains(&format!("is not sent to {host}.")),
+            message.contains(&format!("adls.sas-token is not used for {host}.")),
             "{message}"
         );
-        assert!(
-            message.contains(&format!("adls.sas-token.{host}")),
-            "{message}"
-        );
-        assert!(message.contains("adls.account-name"), "{message}");
         assert!(!message.contains("global-token"), "{message}");
+        message
+    }
+
+    fn assert_advises_only_a_per_host_token(message: &str, host: &str) {
+        assert!(
+            message.contains("only to the adls.account-name account on core.windows.net."),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("Set adls.sas-token.{host} for this host.")),
+            "{message}"
+        );
+        assert!(!message.contains("limits this storage"), "{message}");
     }
 
     #[test]
@@ -379,18 +414,30 @@ mod tests {
             "sv=2024-01-01&sig=global-token",
         )]);
 
-        for (location, host) in [
-            (
-                "abfss://myfs@victim.dfs.attacker.invalid/a.parquet",
-                "victim.dfs.attacker.invalid",
+        let attacker_host = "victim.dfs.attacker.invalid";
+        let attacker = global_token_failure_message(
+            &storage,
+            "abfss://myfs@victim.dfs.attacker.invalid/a.parquet",
+            attacker_host,
+        );
+        let public = global_token_failure_message(
+            &storage,
+            "abfss://myfs@otheraccount.dfs.core.windows.net/a.parquet",
+            "otheraccount.dfs.core.windows.net",
+        );
+
+        assert_advises_only_a_per_host_token(&attacker, attacker_host);
+        assert!(
+            public.contains(
+                "Set adls.sas-token.otheraccount.dfs.core.windows.net for this host, or set \
+                 adls.account-name to otheraccount."
             ),
-            (
-                "abfss://myfs@otheraccount.dfs.core.windows.net/a.parquet",
-                "otheraccount.dfs.core.windows.net",
-            ),
-        ] {
-            assert_global_token_fails_closed(&storage, location, host);
-        }
+            "{public}"
+        );
+        assert!(
+            public.contains("adls.account-name limits this storage to that one account."),
+            "{public}"
+        );
     }
 
     #[test]
@@ -414,7 +461,8 @@ mod tests {
                 "myaccount.dfs.notcore.windows.net",
             ),
         ] {
-            assert_global_token_fails_closed(&storage, location, host);
+            let message = global_token_failure_message(&storage, location, host);
+            assert_advises_only_a_per_host_token(&message, host);
         }
     }
 
@@ -491,8 +539,50 @@ mod tests {
         )
         .await;
 
+        assert_sent_to(&head, PUBLIC_HOST);
         assert!(request_line(&head).contains("sig=blob-token"), "{head}");
         assert!(!head.contains("dfs-token"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn test_per_host_sas_token_value_is_sent_unchanged() {
+        let token = "sv=2024-01-01&se=2026-12-01T00%3A00%3A00Z&sp=rl&sig=a%2Bb+c/d%3D";
+        let storage = storage_from_props(AzureStorageScheme::Abfs, &[
+            ("adls.sas-token.myaccount.dfs.core.windows.net", token),
+            ("adls.account-key", SHARED_KEY),
+        ]);
+
+        let head = request_head(
+            &storage,
+            "abfs://myfs@myaccount.dfs.core.windows.net/a.parquet",
+        )
+        .await;
+
+        assert!(
+            request_line(&head).contains(&format!("?action=getStatus&{token} HTTP/1.1")),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn test_per_host_sas_token_value_reaches_the_operator_config_unchanged() {
+        let token = " \tsv=2024-01-01&sig=padded-token\t ";
+        let props = HashMap::from([(
+            "adls.sas-token.myaccount.dfs.core.windows.net".to_string(),
+            token.to_string(),
+        )]);
+        let path = "abfss://myfs@myaccount.dfs.core.windows.net/a.parquet"
+            .parse::<AzureStoragePath>()
+            .expect("location parses");
+
+        let config = config_for_location(
+            &AzdlsConfig::default(),
+            &AzureSasTokens::from_props(&props),
+            &path,
+        )
+        .expect("the per-host token is chosen");
+
+        assert_eq!(config.sas_token.as_deref(), Some(token));
     }
 
     #[tokio::test]
@@ -691,11 +781,20 @@ mod tests {
 
         assert_sent_to(&head, "myaccount.dfs.core.chinacloudapi.cn");
         assert!(request_line(&head).contains("sig=global-token"), "{head}");
-        assert_global_token_fails_closed(
+        let message = global_token_failure_message(
             &unpinned,
             location,
             "myaccount.dfs.core.chinacloudapi.cn",
         );
+        assert!(
+            message.contains(
+                "With a configured endpoint it needs adls.account-name, and \
+                 adls.sas-token.<host> keys do not apply."
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("Set adls.sas-token."), "{message}");
+        assert!(!message.contains("core.windows.net"), "{message}");
     }
 
     #[test]
