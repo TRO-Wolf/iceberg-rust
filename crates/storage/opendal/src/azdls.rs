@@ -29,6 +29,7 @@ use opendal::services::AzdlsConfig;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::OperatorCache;
 use crate::utils::from_opendal_error;
 
 /// Local version of `ensure_data_valid` macro since the iceberg crate's macro
@@ -85,21 +86,20 @@ pub(crate) fn azdls_config_parse(mut properties: HashMap<String, String>) -> Res
 }
 
 /// Parsed + validated AzDLS location, ready for operator build / cache keying.
-///
-/// Separates path validation from Operator construction so the Wave C operator
-/// cache can key on `filesystem` and build only on a cache miss.
 pub(crate) struct AzdlsResolved<'a> {
-    /// Cache key / OpenDAL filesystem name.
-    pub filesystem: String,
     /// Operator-relative path (suffix of the absolute location).
     pub relative_path: &'a str,
     path: AzureStoragePath,
 }
 
 impl AzdlsResolved<'_> {
-    /// Build a raw (unlayered) OpenDAL Operator for this filesystem.
-    pub(crate) fn build_operator(&self, config: &AzdlsConfig) -> Result<opendal::Operator> {
-        azdls_config_build(config, &self.path)
+    pub(crate) fn cached_operator(
+        &self,
+        config: &AzdlsConfig,
+        operator_cache: &OperatorCache<AzureStoragePath>,
+    ) -> Result<opendal::Operator> {
+        operator_cache
+            .get_or_insert_with(self.path.clone(), || azdls_config_build(config, &self.path))
     }
 }
 
@@ -118,7 +118,6 @@ pub(crate) fn azdls_resolve<'a>(
     let relative_path = raw_path_after_authority(absolute_path, &path.scheme)?;
 
     Ok(AzdlsResolved {
-        filesystem: path.filesystem.clone(),
         relative_path,
         path,
     })
@@ -135,7 +134,7 @@ pub(crate) fn azdls_create_operator<'a>(
     configured_scheme: &AzureStorageScheme,
 ) -> Result<(opendal::Operator, &'a str)> {
     let resolved = azdls_resolve(absolute_path, config, configured_scheme)?;
-    let op = resolved.build_operator(config)?;
+    let op = azdls_config_build(config, &resolved.path)?;
     Ok((op, resolved.relative_path))
 }
 
@@ -144,7 +143,7 @@ pub(crate) fn azdls_create_operator<'a>(
 ///   paths are expected to contain the `dfs` storage service.
 /// - `wasb[s]` is used to refer to files in Blob Storage directly; paths are
 ///   expected to contain the `blob` storage service.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AzureStorageScheme {
     Abfs,
     Abfss,
@@ -250,8 +249,8 @@ fn azdls_config_build(config: &AzdlsConfig, path: &AzureStoragePath) -> Result<o
 }
 
 /// Represents a fully qualified path to blob/ file in Azure Storage.
-#[derive(Debug, PartialEq)]
-struct AzureStoragePath {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AzureStoragePath {
     /// The scheme of the URL, e.g., `abfss`, `abfs`, `wasbs`, or `wasb`.
     scheme: AzureStorageScheme,
 
@@ -383,10 +382,14 @@ fn validate_storage_and_scheme(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Arc;
 
+    use iceberg::ErrorKind;
+    use opendal::Operator;
     use opendal::services::AzdlsConfig;
 
     use super::{AzureStoragePath, AzureStorageScheme, azdls_config_parse, azdls_create_operator};
+    use crate::{OpenDalStorage, OperatorCache};
 
     #[test]
     fn test_azdls_config_parse() {
@@ -841,5 +844,124 @@ mod tests {
             let endpoint = path.as_endpoint();
             assert_eq!(endpoint, expected, "Test case: {name}");
         }
+    }
+
+    fn path_endpoint_storage(
+        account_name: Option<&str>,
+    ) -> (OpenDalStorage, OperatorCache<AzureStoragePath>) {
+        let operator_cache = OperatorCache::default();
+        let storage = OpenDalStorage::Azdls {
+            configured_scheme: AzureStorageScheme::Abfss,
+            config: Arc::new(AzdlsConfig {
+                account_name: account_name.map(str::to_string),
+                ..Default::default()
+            }),
+            operator_cache: operator_cache.clone(),
+        };
+        (storage, operator_cache)
+    }
+
+    fn cached_operator_count(operator_cache: &OperatorCache<AzureStoragePath>) -> usize {
+        operator_cache
+            .inner
+            .lock()
+            .expect("operator cache lock is not poisoned")
+            .len()
+    }
+
+    fn operator_and_endpoint(storage: &OpenDalStorage, location: &str) -> (Operator, String) {
+        let (operator, _) = storage
+            .create_operator(&location)
+            .unwrap_or_else(|e| panic!("resolve {location:?}: {e}"));
+        let debug = format!("{operator:?}");
+        let endpoint = debug
+            .split_once("endpoint: \"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(endpoint, _)| endpoint.to_string())
+            .unwrap_or_else(|| panic!("no endpoint in operator debug: {debug}"));
+        (operator, endpoint)
+    }
+
+    #[test]
+    fn test_azdls_operator_cache_separates_accounts_in_same_filesystem() {
+        let (storage, operator_cache) = path_endpoint_storage(None);
+
+        let (operator_a, endpoint_a) = operator_and_endpoint(
+            &storage,
+            "abfss://myfs@accounta.dfs.core.windows.net/a.parquet",
+        );
+        let (operator_b, endpoint_b) = operator_and_endpoint(
+            &storage,
+            "abfss://myfs@accountb.dfs.core.windows.net/b.parquet",
+        );
+
+        assert_eq!(endpoint_a, "https://accounta.dfs.core.windows.net");
+        assert_eq!(endpoint_b, "https://accountb.dfs.core.windows.net");
+        assert!(!Arc::ptr_eq(operator_a.inner(), operator_b.inner()));
+        assert_eq!(cached_operator_count(&operator_cache), 2);
+    }
+
+    #[test]
+    fn test_azdls_operator_cache_separates_endpoint_suffixes_for_one_account() {
+        let (storage, operator_cache) = path_endpoint_storage(Some("myaccount"));
+
+        let (operator_public, endpoint_public) = operator_and_endpoint(
+            &storage,
+            "abfss://myfs@myaccount.dfs.core.windows.net/a.parquet",
+        );
+        let (operator_china, endpoint_china) = operator_and_endpoint(
+            &storage,
+            "abfss://myfs@myaccount.dfs.core.chinacloudapi.cn/b.parquet",
+        );
+
+        assert_eq!(endpoint_public, "https://myaccount.dfs.core.windows.net");
+        assert_eq!(
+            endpoint_china,
+            "https://myaccount.dfs.core.chinacloudapi.cn"
+        );
+        assert!(!Arc::ptr_eq(
+            operator_public.inner(),
+            operator_china.inner()
+        ));
+        assert_eq!(cached_operator_count(&operator_cache), 2);
+    }
+
+    #[test]
+    fn test_azdls_operator_cache_never_serves_a_location_with_another_scheme() {
+        let (storage, operator_cache) = path_endpoint_storage(None);
+        operator_and_endpoint(
+            &storage,
+            "abfss://myfs@myaccount.dfs.core.windows.net/a.parquet",
+        );
+
+        let error = storage
+            .create_operator(&"abfs://myfs@myaccount.dfs.core.windows.net/a.parquet")
+            .expect_err("abfs location on an abfss storage must not resolve");
+
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert!(error.message().contains("Scheme mismatch"), "{error}");
+        assert_eq!(cached_operator_count(&operator_cache), 1);
+    }
+
+    #[test]
+    fn test_azdls_operator_cache_reuses_operator_for_same_location_tuple() {
+        let (storage, operator_cache) = path_endpoint_storage(None);
+
+        let (operator_first, endpoint_first) = operator_and_endpoint(
+            &storage,
+            "abfss://myfs@myaccount.dfs.core.windows.net/dir/a.parquet",
+        );
+        let (operator_again, endpoint_again) = operator_and_endpoint(
+            &storage,
+            "abfss://myfs@myaccount.dfs.core.windows.net/other/b.parquet?x#y",
+        );
+        let (operator_root, _) =
+            operator_and_endpoint(&storage, "abfss://myfs@myaccount.dfs.core.windows.net");
+
+        assert_eq!(endpoint_first, "https://myaccount.dfs.core.windows.net");
+        assert_eq!(endpoint_again, endpoint_first);
+        assert!(Arc::ptr_eq(operator_first.inner(), operator_again.inner()));
+        assert!(Arc::ptr_eq(operator_first.inner(), operator_root.inner()));
+        assert_eq!(cached_operator_count(&operator_cache), 1);
     }
 }
