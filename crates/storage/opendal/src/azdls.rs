@@ -233,12 +233,7 @@ impl AzureStoragePath {
     ///
     /// This is possible because the path is fully qualified.
     fn as_endpoint(&self) -> String {
-        format!(
-            "{}://{}.dfs.{}",
-            self.scheme.as_http_scheme(),
-            self.account_name,
-            self.endpoint_suffix
-        )
+        format!("https://{}.dfs.{}", self.account_name, self.endpoint_suffix)
     }
 }
 
@@ -711,42 +706,24 @@ mod tests {
 
     #[test]
     fn test_azure_storage_path_endpoint() {
-        let test_cases = vec![
-            (
-                "abfss uses https",
-                AzureStoragePath {
-                    scheme: AzureStorageScheme::Abfss,
-                    filesystem: "myfs".to_string(),
-                    account_name: "myaccount".to_string(),
-                    endpoint_suffix: "core.windows.net".to_string(),
-                },
-                "https://myaccount.dfs.core.windows.net",
-            ),
-            (
-                "abfs uses http",
-                AzureStoragePath {
-                    scheme: AzureStorageScheme::Abfs,
-                    filesystem: "myfs".to_string(),
-                    account_name: "myaccount".to_string(),
-                    endpoint_suffix: "core.windows.net".to_string(),
-                },
-                "http://myaccount.dfs.core.windows.net",
-            ),
-            (
-                "wasbs uses https and dfs",
-                AzureStoragePath {
-                    scheme: AzureStorageScheme::Abfss,
-                    filesystem: "myfs".to_string(),
-                    account_name: "myaccount".to_string(),
-                    endpoint_suffix: "core.windows.net".to_string(),
-                },
-                "https://myaccount.dfs.core.windows.net",
-            ),
-        ];
+        for scheme in [
+            AzureStorageScheme::Abfss,
+            AzureStorageScheme::Abfs,
+            AzureStorageScheme::Wasbs,
+            AzureStorageScheme::Wasb,
+        ] {
+            let path = AzureStoragePath {
+                scheme: scheme.clone(),
+                filesystem: "myfs".to_string(),
+                account_name: "myaccount".to_string(),
+                endpoint_suffix: "core.chinacloudapi.cn".to_string(),
+            };
 
-        for (name, path, expected) in test_cases {
-            let endpoint = path.as_endpoint();
-            assert_eq!(endpoint, expected, "Test case: {name}");
+            assert_eq!(
+                path.as_endpoint(),
+                "https://myaccount.dfs.core.chinacloudapi.cn",
+                "{scheme}"
+            );
         }
     }
 
@@ -893,5 +870,89 @@ mod tests {
         assert!(Arc::ptr_eq(operator_first.inner(), operator_again.inner()));
         assert!(Arc::ptr_eq(operator_first.inner(), operator_root.inner()));
         assert_eq!(cached_operator_count(&operator_cache), 1);
+    }
+
+    fn storage_with_endpoint(scheme: AzureStorageScheme, endpoint: &str) -> OpenDalStorage {
+        OpenDalStorage::Azdls {
+            configured_scheme: scheme,
+            config: Arc::new(AzdlsConfig {
+                endpoint: Some(endpoint.to_string()),
+                ..Default::default()
+            }),
+            sas_tokens_by_host: AzureSasTokens::default(),
+            operator_cache: OperatorCache::default(),
+        }
+    }
+
+    #[test]
+    fn test_azdls_tls_scheme_refuses_a_configured_plain_http_endpoint() {
+        for (scheme, location) in [
+            (
+                AzureStorageScheme::Abfss,
+                "abfss://myfs@myaccount.dfs.core.windows.net/a",
+            ),
+            (
+                AzureStorageScheme::Wasbs,
+                "wasbs://myfs@myaccount.blob.core.windows.net/a",
+            ),
+        ] {
+            let storage = storage_with_endpoint(scheme, "http://storage-proxy.core.windows.net");
+
+            let error = storage
+                .create_operator(&location)
+                .expect_err("a TLS scheme must not use a plain http endpoint");
+
+            assert_eq!(error.kind(), ErrorKind::DataInvalid, "{location:?}");
+            assert!(
+                error
+                    .message()
+                    .contains("does not use the expected http scheme https"),
+                "{location:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_azdls_configured_endpoint_is_used_as_configured_for_every_scheme() {
+        let plain = "http://storage-proxy.core.windows.net";
+        let tls = "https://storage-proxy.core.windows.net";
+        for (scheme, location, endpoint) in [
+            (
+                AzureStorageScheme::Abfss,
+                "abfss://myfs@myaccount.dfs.core.windows.net/a",
+                tls,
+            ),
+            (
+                AzureStorageScheme::Wasbs,
+                "wasbs://myfs@myaccount.blob.core.windows.net/a",
+                tls,
+            ),
+            (
+                AzureStorageScheme::Abfs,
+                "abfs://myfs@myaccount.dfs.core.windows.net/a",
+                plain,
+            ),
+            (
+                AzureStorageScheme::Abfs,
+                "abfs://myfs@myaccount.dfs.core.windows.net/a",
+                tls,
+            ),
+            (
+                AzureStorageScheme::Wasb,
+                "wasb://myfs@myaccount.blob.core.windows.net/a",
+                plain,
+            ),
+            (
+                AzureStorageScheme::Wasb,
+                "wasb://myfs@myaccount.blob.core.windows.net/a",
+                tls,
+            ),
+        ] {
+            let storage = storage_with_endpoint(scheme, endpoint);
+
+            let (_, operator_endpoint) = operator_and_endpoint(&storage, location);
+
+            assert_eq!(operator_endpoint, endpoint, "{location:?}");
+        }
     }
 }

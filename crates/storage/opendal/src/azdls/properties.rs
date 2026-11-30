@@ -204,16 +204,13 @@ fn unpinned_global_sas_token_advice(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::io::{ErrorKind as IoErrorKind, Read, Write};
-    use std::net::TcpListener;
-    use std::sync::Arc;
-    use std::thread::JoinHandle;
-    use std::time::{Duration, Instant};
+    use std::sync::{Arc, Mutex};
 
     use iceberg::ErrorKind;
     use iceberg::io::{StorageConfig, StorageFactory};
+    use opendal::Buffer;
     use opendal::layers::HttpClientLayer;
-    use opendal::raw::HttpClient;
+    use opendal::raw::{HttpBody, HttpClient, HttpFetch};
     use opendal::services::AzdlsConfig;
 
     use super::{AzureSasTokens, azdls_config_parse, azdls_storage, config_for_location};
@@ -283,6 +280,8 @@ mod tests {
 
     const PUBLIC_HOST: &str = "myaccount.dfs.core.windows.net";
 
+    const PUBLIC_ORIGIN: &str = "https://myaccount.dfs.core.windows.net";
+
     fn storage_from_props(scheme: AzureStorageScheme, props: &[(&str, &str)]) -> OpenDalStorage {
         let storage_config = props
             .iter()
@@ -292,74 +291,72 @@ mod tests {
         azdls_storage(&scheme, &storage_config).expect("azure storage builds from props")
     }
 
-    fn spawn_recording_proxy() -> (String, JoinHandle<Option<String>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind recording proxy");
-        let address = listener.local_addr().expect("recording proxy address");
-        listener
-            .set_nonblocking(true)
-            .expect("non-blocking recording proxy");
-        let recorder = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error)
-                        if error.kind() == IoErrorKind::WouldBlock && Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(Duration::from_millis(10))
-                    }
-                    Err(_) => return None,
-                }
-            };
-            stream.set_nonblocking(false).ok()?;
-            stream
-                .set_read_timeout(Some(Duration::from_secs(20)))
-                .ok()?;
-            let mut head = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-                let read = stream.read(&mut buffer).ok()?;
-                if read == 0 {
-                    break;
-                }
-                head.extend_from_slice(&buffer[..read]);
-            }
-            stream
-                .write_all(
-                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                )
-                .ok()?;
-            Some(String::from_utf8_lossy(&head).into_owned())
-        });
-        (format!("http://{address}"), recorder)
+    #[derive(Clone, Default)]
+    struct RecordingFetcher {
+        request_heads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HttpFetch for RecordingFetcher {
+        async fn fetch(
+            &self,
+            request: http::Request<Buffer>,
+        ) -> opendal::Result<http::Response<HttpBody>> {
+            let header_lines: String = request
+                .headers()
+                .iter()
+                .map(|(name, value)| {
+                    format!("{name}: {}\r\n", String::from_utf8_lossy(value.as_bytes()))
+                })
+                .collect();
+            let head = format!(
+                "{} {} {:?}\r\n{header_lines}\r\n",
+                request.method(),
+                request.uri(),
+                request.version()
+            );
+            self.request_heads
+                .lock()
+                .expect("request recorder lock is not poisoned")
+                .push(head);
+            Err(opendal::Error::new(
+                opendal::ErrorKind::NotFound,
+                "the recording fetcher sends no request",
+            ))
+        }
     }
 
     async fn request_head(storage: &OpenDalStorage, location: &str) -> String {
-        let (proxy_url, recorder) = spawn_recording_proxy();
-        let client = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::all(&proxy_url).expect("recording proxy url"))
-            .build()
-            .expect("proxied http client");
+        let fetcher = RecordingFetcher::default();
         let (operator, relative_path) = storage
             .create_operator(&location)
             .unwrap_or_else(|e| panic!("resolve {location:?}: {e}"));
-        let operator = operator.layer(HttpClientLayer::new(HttpClient::with(client)));
+        let operator = operator.layer(HttpClientLayer::new(HttpClient::with(fetcher.clone())));
         let stat = operator.stat(relative_path).await;
-        assert!(stat.is_err(), "the recording proxy answers 404: {stat:?}");
-        recorder
-            .join()
-            .expect("recording proxy thread")
-            .unwrap_or_else(|| panic!("no request reached the recording proxy for {location:?}"))
+        assert!(
+            stat.is_err(),
+            "the recording fetcher answers no request: {stat:?}"
+        );
+        let mut request_heads = fetcher
+            .request_heads
+            .lock()
+            .expect("request recorder lock is not poisoned")
+            .clone();
+        assert_eq!(
+            request_heads.len(),
+            1,
+            "one request for {location:?}: {request_heads:?}"
+        );
+        request_heads.remove(0)
     }
 
     fn request_line(head: &str) -> &str {
         head.lines().next().unwrap_or_default()
     }
 
-    fn assert_sent_to(head: &str, host: &str) {
+    fn assert_sent_to(head: &str, origin: &str) {
         assert!(
-            request_line(head).starts_with(&format!("HEAD http://{host}/")),
-            "request line {:?} does not go to {host}",
+            request_line(head).starts_with(&format!("HEAD {origin}/")),
+            "request line {:?} does not go to {origin}",
             request_line(head)
         );
     }
@@ -482,7 +479,7 @@ mod tests {
         )
         .await;
 
-        assert_sent_to(&head, PUBLIC_HOST);
+        assert_sent_to(&head, PUBLIC_ORIGIN);
         assert!(request_line(&head).contains("sig=global-token"), "{head}");
     }
 
@@ -511,13 +508,13 @@ mod tests {
         )
         .await;
 
-        assert_sent_to(&public, PUBLIC_HOST);
+        assert_sent_to(&public, PUBLIC_ORIGIN);
         assert!(
             request_line(&public).contains("sig=public-token"),
             "{public}"
         );
         assert!(!public.contains("china-token"), "{public}");
-        assert_sent_to(&china, "myaccount.dfs.core.chinacloudapi.cn");
+        assert_sent_to(&china, "https://myaccount.dfs.core.chinacloudapi.cn");
         assert!(request_line(&china).contains("sig=china-token"), "{china}");
         assert!(!china.contains("public-token"), "{china}");
     }
@@ -542,7 +539,7 @@ mod tests {
         )
         .await;
 
-        assert_sent_to(&head, PUBLIC_HOST);
+        assert_sent_to(&head, PUBLIC_ORIGIN);
         assert!(request_line(&head).contains("sig=blob-token"), "{head}");
         assert!(!head.contains("dfs-token"), "{head}");
     }
@@ -613,7 +610,7 @@ mod tests {
         )
         .await;
 
-        assert_sent_to(&head, PUBLIC_HOST);
+        assert_sent_to(&head, PUBLIC_ORIGIN);
         assert_shared_key_without_sas(&head);
     }
 
@@ -654,7 +651,7 @@ mod tests {
         )
         .await;
 
-        assert_sent_to(&head, "otheraccount.dfs.core.windows.net");
+        assert_sent_to(&head, "https://otheraccount.dfs.core.windows.net");
         assert!(request_line(&head).contains("sig=per-host-token"), "{head}");
         assert!(!head.contains("global-token"), "{head}");
     }
@@ -723,8 +720,41 @@ mod tests {
         )
         .await;
 
-        assert_sent_to(&head, "otheraccount.dfs.core.windows.net");
+        assert_sent_to(&head, "https://otheraccount.dfs.core.windows.net");
         assert_shared_key_without_sas(&head);
+    }
+
+    #[tokio::test]
+    async fn test_location_endpoint_uses_https_for_every_scheme() {
+        for (scheme, location) in [
+            (
+                AzureStorageScheme::Abfss,
+                "abfss://myfs@myaccount.dfs.core.windows.net/a.parquet",
+            ),
+            (
+                AzureStorageScheme::Abfs,
+                "abfs://myfs@myaccount.dfs.core.windows.net/a.parquet",
+            ),
+            (
+                AzureStorageScheme::Wasbs,
+                "wasbs://myfs@myaccount.blob.core.windows.net/a.parquet",
+            ),
+            (
+                AzureStorageScheme::Wasb,
+                "wasb://myfs@myaccount.blob.core.windows.net/a.parquet",
+            ),
+        ] {
+            let storage = storage_from_props(scheme, &[("adls.account-key", SHARED_KEY)]);
+
+            let head = request_head(&storage, location).await;
+
+            assert_eq!(
+                request_line(&head),
+                format!("HEAD {PUBLIC_ORIGIN}/myfs/a.parquet?action=getStatus HTTP/1.1"),
+                "{location:?}"
+            );
+            assert_shared_key_without_sas(&head);
+        }
     }
 
     fn configured_endpoint_storage(
@@ -759,7 +789,7 @@ mod tests {
 
         let head = request_head(&storage, "abfs://myfs@hostb.dfs.core.windows.net/a.parquet").await;
 
-        assert_sent_to(&head, "hosta.dfs.core.windows.net");
+        assert_sent_to(&head, "http://hosta.dfs.core.windows.net");
         assert_shared_key_without_sas(&head);
     }
 
@@ -782,7 +812,7 @@ mod tests {
 
         let head = request_head(&pinned, location).await;
 
-        assert_sent_to(&head, "myaccount.dfs.core.chinacloudapi.cn");
+        assert_sent_to(&head, "http://myaccount.dfs.core.chinacloudapi.cn");
         assert!(request_line(&head).contains("sig=global-token"), "{head}");
         let message = global_token_failure_message(
             &unpinned,
