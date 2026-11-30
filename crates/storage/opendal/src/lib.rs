@@ -545,7 +545,7 @@ impl OpenDalStorage {
                 // `s3`, `s3a` and `s3n` are aliases of one object store, as in Java
                 // `S3FileIO`. A location resolves under any alias, whichever one the
                 // storage was configured with.
-                let relative_path = match s3_relative_path(path, bucket) {
+                let relative_path = match s3_relative_path(path, bucket)? {
                     Some(relative_path) => relative_path,
                     None => {
                         let accepted = S3_SCHEME_ALIASES
@@ -586,13 +586,12 @@ impl OpenDalStorage {
                         format!("Invalid gcs url: {path}, bucket is required"),
                     )
                 })?;
-                let relative_path = crate::utils::scheme_relative_path(path, &["gs"], bucket)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::DataInvalid,
-                            format!("Invalid gcs url: {path}, should be under gs://{bucket}"),
-                        )
-                    })?;
+                let relative_path = gcs_relative_path(path, bucket)?.ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::DataInvalid,
+                        format!("Invalid gcs url: {path}, should be under gs://{bucket}"),
+                    )
+                })?;
                 let op = operator_cache
                     .get_or_insert_with(bucket.to_string(), || gcs_config_build(config, path))?;
                 Ok((op, relative_path))
@@ -614,13 +613,12 @@ impl OpenDalStorage {
                         format!("Invalid oss url: {path}, missing bucket"),
                     )
                 })?;
-                let relative_path = crate::utils::scheme_relative_path(path, &["oss"], bucket)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::DataInvalid,
-                            format!("Invalid oss url: {path}, should be under oss://{bucket}"),
-                        )
-                    })?;
+                let relative_path = oss_relative_path(path, bucket)?.ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::DataInvalid,
+                        format!("Invalid oss url: {path}, should be under oss://{bucket}"),
+                    )
+                })?;
                 let op = operator_cache
                     .get_or_insert_with(bucket.to_string(), || oss_config_build(config, path))?;
                 Ok((op, relative_path))

@@ -23,7 +23,7 @@ use opendal::services::OssConfig;
 use opendal::{Configurator, Operator};
 use url::Url;
 
-use crate::utils::from_opendal_error;
+use crate::utils::{HttpBackend, checked_relative_path, from_opendal_error};
 
 /// Parse iceberg props to oss config.
 pub(crate) fn oss_config_parse(mut m: HashMap<String, String>) -> Result<OssConfig> {
@@ -39,6 +39,10 @@ pub(crate) fn oss_config_parse(mut m: HashMap<String, String>) -> Result<OssConf
     };
 
     Ok(cfg)
+}
+
+pub(crate) fn oss_relative_path<'a>(path: &'a str, bucket: &str) -> Result<Option<&'a str>> {
+    checked_relative_path(HttpBackend::Oss, path, &["oss"], bucket)
 }
 
 /// Build new opendal operator from give path.

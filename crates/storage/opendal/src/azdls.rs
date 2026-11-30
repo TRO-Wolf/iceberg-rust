@@ -25,9 +25,11 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::OperatorCache;
-use crate::utils::from_opendal_error;
+use crate::utils::{HttpBackend, from_opendal_error, reject_dot_segments};
 
 mod properties;
+#[cfg(test)]
+mod wire_path_tests;
 
 use properties::config_for_location;
 pub(crate) use properties::{AzureSasTokens, azdls_storage};
@@ -76,6 +78,12 @@ pub(crate) fn azdls_resolve<'a>(
     match_path_with_config(&path, config, configured_scheme)?;
 
     let relative_path = raw_path_after_authority(absolute_path, &path.scheme)?;
+    reject_dot_segments(
+        HttpBackend::Azdls,
+        absolute_path,
+        &path.filesystem,
+        relative_path,
+    )?;
 
     Ok(AzdlsResolved {
         relative_path,

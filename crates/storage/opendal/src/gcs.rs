@@ -27,7 +27,7 @@ use opendal::Operator;
 use opendal::services::GcsConfig;
 use url::Url;
 
-use crate::utils::{from_opendal_error, is_truthy};
+use crate::utils::{HttpBackend, checked_relative_path, from_opendal_error, is_truthy};
 
 /// Parse iceberg properties to [`GcsConfig`].
 pub(crate) fn gcs_config_parse(mut m: HashMap<String, String>) -> Result<GcsConfig> {
@@ -68,6 +68,10 @@ pub(crate) fn gcs_config_parse(mut m: HashMap<String, String>) -> Result<GcsConf
     };
 
     Ok(cfg)
+}
+
+pub(crate) fn gcs_relative_path<'a>(path: &'a str, bucket: &str) -> Result<Option<&'a str>> {
+    checked_relative_path(HttpBackend::Gcs, path, &["gs"], bucket)
 }
 
 /// Build a new OpenDAL [`Operator`] based on a provided [`GcsConfig`].
