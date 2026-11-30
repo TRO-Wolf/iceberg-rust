@@ -22,7 +22,7 @@ use bytes::Bytes;
 use iceberg::io::{FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage};
 use iceberg::{Error, ErrorKind, Result};
 
-use super::utils::{from_opendal_error, join_list_location};
+use super::utils::{RedactedError, from_opendal_error, join_list_location};
 use super::{
     OpenDalReader, OpenDalStorage, OpenDalWriter, buffer_to_bytes,
     file_meta_from_complete_list_entry, list_entry_metadata_complete, stat_incomplete_list_entries,
@@ -84,7 +84,7 @@ impl Storage for OpenDalStorage {
                     ErrorKind::PreconditionFailed,
                     format!("Cannot create {path}: file already exists"),
                 )
-                .with_source(error))
+                .with_source(RedactedError::new(&error)))
             }
             Err(error) if error.kind() == opendal::ErrorKind::Unsupported => {
                 if self.exists(path).await? {

@@ -202,6 +202,9 @@ fn unpinned_global_sas_token_advice(
 }
 
 #[cfg(test)]
+mod error_text_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
