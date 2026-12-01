@@ -24,7 +24,7 @@ use arrow_array::{
     Array, ArrayRef, Date32Array, Int32Array, TimestampMicrosecondArray, TimestampNanosecondArray,
 };
 use arrow_schema::{DataType, TimeUnit};
-use chrono::{DateTime, Datelike, Duration, NaiveDate};
+use chrono::{DateTime, Datelike, NaiveDate};
 
 use super::TransformFunction;
 use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType};
@@ -36,10 +36,8 @@ const MICROSECONDS_PER_HOUR: i64 = 3_600_000_000;
 const NANOSECONDS_PER_HOUR: i64 = 3_600_000_000_000;
 /// Year of unix epoch.
 const UNIX_EPOCH_YEAR: i32 = 1970;
-/// One second in micros.
-const MICROS_PER_SECOND: i64 = 1_000_000;
-/// One second in nanos.
-const NANOS_PER_SECOND: i64 = 1_000_000_000;
+const MICROSECONDS_PER_DAY: i64 = 86_400_000_000;
+const NANOSECONDS_PER_DAY: i64 = 86_400_000_000_000;
 
 /// Convert a `date` literal (days from 1970-01-01) to a [`NaiveDate`].
 ///
@@ -229,55 +227,21 @@ pub struct Day;
 impl Day {
     #[inline]
     fn day_timestamp_micro(v: i64) -> Result<i32> {
-        let secs = v / MICROS_PER_SECOND;
-
-        let (nanos, offset) = if v >= 0 {
-            let nanos = (v.rem_euclid(MICROS_PER_SECOND) * 1_000) as u32;
-            let offset = 0i64;
-            (nanos, offset)
-        } else {
-            let v = v + 1;
-            let nanos = (v.rem_euclid(MICROS_PER_SECOND) * 1_000) as u32;
-            let offset = 1i64;
-            (nanos, offset)
-        };
-
-        let delta = Duration::new(secs, nanos).ok_or_else(|| {
-            Error::new(
-                ErrorKind::DataInvalid,
-                format!("Failed to create 'TimeDelta' from seconds {secs} and nanos {nanos}"),
-            )
-        })?;
-
-        let days = (delta.num_days() - offset) as i32;
-
-        Ok(days)
+        Self::day_number(v.div_euclid(MICROSECONDS_PER_DAY))
     }
 
+    #[inline]
     fn day_timestamp_nano(v: i64) -> Result<i32> {
-        let secs = v / NANOS_PER_SECOND;
+        Self::day_number(v.div_euclid(NANOSECONDS_PER_DAY))
+    }
 
-        let (nanos, offset) = if v >= 0 {
-            let nanos = (v.rem_euclid(NANOS_PER_SECOND)) as u32;
-            let offset = 0i64;
-            (nanos, offset)
-        } else {
-            let v = v + 1;
-            let nanos = (v.rem_euclid(NANOS_PER_SECOND)) as u32;
-            let offset = 1i64;
-            (nanos, offset)
-        };
-
-        let delta = Duration::new(secs, nanos).ok_or_else(|| {
+    fn day_number(days: i64) -> Result<i32> {
+        i32::try_from(days).map_err(|_| {
             Error::new(
                 ErrorKind::DataInvalid,
-                format!("Failed to create 'TimeDelta' from seconds {secs} and nanos {nanos}"),
+                format!("Day {days} from 1970-01-01 is out of range for the day transform"),
             )
-        })?;
-
-        let days = (delta.num_days() - offset) as i32;
-
-        Ok(days)
+        })
     }
 }
 
