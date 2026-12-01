@@ -1632,7 +1632,7 @@ mod tests {
         let result = strict_projection.strict_project(&predicate).unwrap();
         assert_eq!(
             result.to_string(),
-            "((((pcol1 > 1969-12-30) AND (pcol2 > 1969-12-30)) AND (pcol3 > 1969-12-30)) AND (pcol4 > 1969-12-30)) AND (pcol5 > 1969-12-30)"
+            "((((pcol1 > 1969-12-30) AND (pcol2 > 1969-12-31)) AND (pcol3 > 1969-12-31)) AND (pcol4 > 1969-12-31)) AND (pcol5 > 1969-12-31)"
                 .to_string()
         );
 
@@ -1660,7 +1660,7 @@ mod tests {
         let result = strict_projection.strict_project(&predicate).unwrap();
         assert_eq!(
             result.to_string(),
-            "((((pcol1 > 1969-12-29) AND (pcol2 > 1969-12-29)) AND (pcol3 > 1969-12-29)) AND (pcol4 > 1969-12-29)) AND (pcol5 > 1969-12-29)"
+            "((((pcol1 > 1969-12-29) AND (pcol2 > 1969-12-30)) AND (pcol3 > 1969-12-30)) AND (pcol4 > 1969-12-30)) AND (pcol5 > 1969-12-30)"
                 .to_string()
         );
 
@@ -1674,7 +1674,7 @@ mod tests {
             .bind(schema.clone(), false)
             .unwrap();
         let result = strict_projection.strict_project(&predicate).unwrap();
-        assert_eq!(result.to_string(), "((((pcol1 != 1969-12-30) AND (pcol2 != 1969-12-30)) AND (pcol3 != 1969-12-30)) AND (pcol4 != 1969-12-30)) AND (pcol5 != 1969-12-30)".to_string());
+        assert_eq!(result.to_string(), "((((pcol1 != 1969-12-30) AND (pcol2 NOT IN (1969-12-31, 1969-12-30))) AND (pcol3 NOT IN (1969-12-31, 1969-12-30))) AND (pcol4 NOT IN (1969-12-31, 1969-12-30))) AND (pcol5 NOT IN (1969-12-31, 1969-12-30))".to_string());
 
         // test not in: (col1 NOT IN (1969-12-30, 1969-12-31)) AND (col2 NOT IN (1969-12-30, 1969-12-31)) AND (col3 NOT IN (1969-12-30, 1969-12-31)) AND (col4 NOT IN (1969-12-30, 1969-12-31)) AND (col5 NOT IN (1969-12-30, 1969-12-31))
         let predicate = Reference::new("col1")
@@ -1724,7 +1724,7 @@ mod tests {
             .bind(schema.clone(), false)
             .unwrap();
         let result = strict_projection.strict_project(&predicate).unwrap();
-        assert_eq!(result.to_string(), "((((pcol1 NOT IN (1969-12-31, 1969-12-30)) AND (pcol2 NOT IN (1969-12-31, 1969-12-30))) AND (pcol3 NOT IN (1969-12-31, 1969-12-30))) AND (pcol4 NOT IN (1969-12-31, 1969-12-30))) AND (pcol5 NOT IN (1969-12-31, 1969-12-30))".to_string());
+        assert_eq!(result.to_string(), "((((pcol1 NOT IN (1969-12-31, 1969-12-30)) AND (pcol2 NOT IN (1970-01-01, 1969-12-31, 1969-12-30))) AND (pcol3 NOT IN (1969-12-30, 1970-01-01, 1969-12-31))) AND (pcol4 NOT IN (1969-12-30, 1970-01-01, 1969-12-31))) AND (pcol5 NOT IN (1969-12-30, 1970-01-01, 1969-12-31))".to_string());
 
         // test in
         let predicate = Reference::new("col1")

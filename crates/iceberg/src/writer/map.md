@@ -44,6 +44,7 @@ The file-writing layer (Java `data/` writers): Arrow batches in → data / delet
 | `write_defaults_tests.rs` | the `#[cfg(test)]` cell module for `write_defaults.rs` (extracted for the file-size ceiling); shared `pub(crate)` fixtures used by `base_writer/data_file_writer_tests.rs` |
 | `base_writer/data_file_writer_tests.rs` | the `#[cfg(test)]` cell module for `base_writer/data_file_writer.rs` (extracted for the file-size ceiling); reuses the `write_defaults_tests.rs` fixtures |
 | `file_writer/rolling_writer.rs` | size-based file rolling |
+| `file_writer/decimal_precision.rs` | the per-value precision check for `decimal(p,s)` with `p` above 18 that `ParquetWriter::write` runs before each batch, under every metrics mode (ICE-DECIMAL-WRITE-PRECISION-1) |
 | `file_writer/location_generator.rs` | file naming/placement |
 | `partitioning/fanout_writer.rs` | concurrent multi-partition fanout. **F-20:** `close` sorts partition-value keys (nulls first, spec-field order, primitive literal ascending) then drains writers by key. Row R115 |
 | `partitioning/clustered_writer.rs` | sorted-input single-partition-at-a-time |

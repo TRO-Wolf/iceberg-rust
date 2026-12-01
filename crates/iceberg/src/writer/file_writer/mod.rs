@@ -28,6 +28,7 @@ mod any_writer;
 pub use any_writer::{AnyFileWriter, AnyFileWriterBuilder};
 mod avro_reject;
 mod avro_writer;
+mod decimal_precision;
 pub use avro_writer::{AvroWriter, AvroWriterBuilder};
 mod orc_writer;
 pub use orc_writer::{OrcWriter, OrcWriterBuilder};

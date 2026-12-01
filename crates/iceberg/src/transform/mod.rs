@@ -83,6 +83,9 @@ pub fn create_transform_function(transform: &Transform) -> Result<BoxedTransform
 }
 
 #[cfg(test)]
+mod tests;
+
+#[cfg(test)]
 mod test {
     use std::collections::HashSet;
     use std::sync::Arc;
