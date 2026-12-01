@@ -495,7 +495,10 @@ impl Transform {
             Transform::Year | Transform::Month | Transform::Day | Transform::Hour => {
                 match predicate {
                     BoundPredicate::Unary(expr) => Self::project_unary(expr.op(), name),
-                    BoundPredicate::Binary(expr) => self.truncate_number_strict(name, expr, &func),
+                    BoundPredicate::Binary(expr) => Ok(self.fix_strict_day_projection(
+                        expr.literal(),
+                        self.truncate_number_strict(name, expr, &func)?,
+                    )),
                     BoundPredicate::Set(expr) => {
                         self.project_set_expr(expr, PredicateOperator::NotIn, name, &func)
                     }
@@ -799,62 +802,6 @@ impl Transform {
         }
     }
 
-    /// Adjust projection for temporal transforms, align with Java
-    /// implementation: https://github.com/apache/iceberg/blob/main/api/src/main/java/org/apache/iceberg/transforms/ProjectionUtil.java#L275
-    fn adjust_time_projection(
-        &self,
-        op: &PredicateOperator,
-        original: &Datum,
-        transformed: &Datum,
-    ) -> Option<AdjustedProjection> {
-        let should_adjust = match self {
-            Transform::Day => matches!(original.data_type(), PrimitiveType::Timestamp),
-            Transform::Year | Transform::Month => true,
-            _ => false,
-        };
-
-        if should_adjust && let &PrimitiveLiteral::Int(v) = transformed.literal() {
-            match op {
-                PredicateOperator::LessThan
-                | PredicateOperator::LessThanOrEq
-                | PredicateOperator::In => {
-                    if v < 0 {
-                        // # TODO
-                        // An ugly hack to fix. Refine the increment and decrement logic later.
-                        match self {
-                            Transform::Day => {
-                                return Some(AdjustedProjection::Single(Datum::date(v + 1)));
-                            }
-                            _ => {
-                                return Some(AdjustedProjection::Single(Datum::int(v + 1)));
-                            }
-                        }
-                    };
-                }
-                PredicateOperator::Eq => {
-                    if v < 0 {
-                        let new_set = FnvHashSet::from_iter(vec![
-                            transformed.to_owned(),
-                            // # TODO
-                            // An ugly hack to fix. Refine the increment and decrement logic later.
-                            {
-                                match self {
-                                    Transform::Day => Datum::date(v + 1),
-                                    _ => Datum::int(v + 1),
-                                }
-                            },
-                        ]);
-                        return Some(AdjustedProjection::Set(new_set));
-                    }
-                }
-                _ => {
-                    return None;
-                }
-            }
-        };
-        None
-    }
-
     // Increment for Int, Long, Decimal, Date, Timestamp
     // Ignore other types
     #[inline]
@@ -1121,6 +1068,9 @@ enum AdjustedProjection {
     Single(Datum),
     Set(FnvHashSet<Datum>),
 }
+
+#[path = "transform_pre_epoch.rs"]
+mod pre_epoch;
 
 #[cfg(test)]
 #[path = "transform_tests.rs"]

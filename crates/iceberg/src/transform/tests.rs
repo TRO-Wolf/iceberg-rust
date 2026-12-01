@@ -21,7 +21,9 @@ use arrow_array::{ArrayRef, Date32Array, TimestampMicrosecondArray, TimestampNan
 use chrono::{NaiveDate, NaiveDateTime};
 
 use super::create_transform_function;
-use crate::spec::{Datum, Transform};
+use super::test::TestProjectionFixture;
+use crate::expr::{Predicate, PredicateOperator};
+use crate::spec::{Datum, NestedField, PrimitiveType, Transform, Type};
 
 const PRE_EPOCH_VALUES: [&str; 12] = [
     "1969-12-30 23:59:59.5",
@@ -117,4 +119,197 @@ fn test_day_floors_year_one_and_the_i64_extremes() {
         day_literal(Datum::timestamp_nanos(i64::MIN)),
         Datum::date(-106_752)
     );
+}
+
+fn sorted_set(predicate: &Predicate) -> (PredicateOperator, Vec<String>) {
+    let Predicate::Set(expr) = predicate else {
+        panic!("expected a set predicate, got {predicate}");
+    };
+    let mut values: Vec<String> = expr.literals().iter().map(ToString::to_string).collect();
+    values.sort();
+    (expr.op(), values)
+}
+
+fn timestamp_fixture(ty: PrimitiveType) -> TestProjectionFixture {
+    TestProjectionFixture::new(
+        Transform::Day,
+        "name",
+        NestedField::required(1, "value", Type::Primitive(ty)),
+    )
+}
+
+fn literal_for(ty: &PrimitiveType, value: &str) -> Datum {
+    match ty {
+        PrimitiveType::Timestamp => Datum::timestamp_micros(micros(value)),
+        PrimitiveType::Timestamptz => Datum::timestamptz_micros(micros(value)),
+        PrimitiveType::TimestampNs => Datum::timestamp_nanos(micros(value) * 1_000),
+        _ => Datum::timestamptz_nanos(micros(value) * 1_000),
+    }
+}
+
+const TIMESTAMP_TYPES: [PrimitiveType; 4] = [
+    PrimitiveType::Timestamp,
+    PrimitiveType::Timestamptz,
+    PrimitiveType::TimestampNs,
+    PrimitiveType::TimestamptzNs,
+];
+
+#[test]
+fn test_day_inclusive_projection_keeps_the_old_next_day_value() -> crate::Result<()> {
+    let value = "1969-12-30 23:59:59.5";
+    for ty in TIMESTAMP_TYPES {
+        let fixture = timestamp_fixture(ty.clone());
+        let literal = literal_for(&ty, value);
+        for op in [PredicateOperator::LessThan, PredicateOperator::LessThanOrEq] {
+            fixture.assert_projection(
+                &fixture.binary_predicate(op, literal.clone()),
+                Some("name <= 1969-12-31"),
+            )?;
+        }
+        for op in [
+            PredicateOperator::GreaterThan,
+            PredicateOperator::GreaterThanOrEq,
+        ] {
+            fixture.assert_projection(
+                &fixture.binary_predicate(op, literal.clone()),
+                Some("name >= 1969-12-30"),
+            )?;
+        }
+        let eq = Transform::Day
+            .project(
+                "name",
+                &fixture.binary_predicate(PredicateOperator::Eq, literal.clone()),
+            )?
+            .expect("equality projects");
+        assert_eq!(
+            sorted_set(&eq),
+            (PredicateOperator::In, vec![
+                "1969-12-30".to_string(),
+                "1969-12-31".to_string()
+            ]),
+            "{ty}"
+        );
+        let set = Transform::Day
+            .project(
+                "name",
+                &fixture.set_predicate(PredicateOperator::In, vec![
+                    literal.clone(),
+                    literal_for(&ty, "1970-01-02 00:00:00"),
+                ]),
+            )?
+            .expect("IN projects");
+        assert_eq!(
+            sorted_set(&set),
+            (PredicateOperator::In, vec![
+                "1969-12-30".to_string(),
+                "1969-12-31".to_string(),
+                "1970-01-02".to_string()
+            ]),
+            "{ty}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_day_projection_over_date_is_not_widened() -> crate::Result<()> {
+    let fixture = timestamp_fixture(PrimitiveType::Date);
+    let day = Datum::date(-2);
+    fixture.assert_projection(
+        &fixture.binary_predicate(PredicateOperator::Eq, day.clone()),
+        Some("name = 1969-12-30"),
+    )?;
+    fixture.assert_projection(
+        &fixture.binary_predicate(PredicateOperator::LessThanOrEq, day.clone()),
+        Some("name <= 1969-12-30"),
+    )?;
+    let strict = Transform::Day.strict_project(
+        "name",
+        &fixture.binary_predicate(PredicateOperator::GreaterThanOrEq, day),
+    )?;
+    assert_eq!(strict.expect("strict >=").to_string(), "name > 1969-12-29");
+    Ok(())
+}
+
+fn strict(
+    ty: &PrimitiveType,
+    op: PredicateOperator,
+    value: &str,
+) -> crate::Result<Option<Predicate>> {
+    let fixture = timestamp_fixture(ty.clone());
+    Transform::Day.strict_project(
+        "name",
+        &fixture.binary_predicate(op, literal_for(ty, value)),
+    )
+}
+
+#[test]
+fn test_day_strict_projection_excludes_the_old_next_day_value() -> crate::Result<()> {
+    for ty in TIMESTAMP_TYPES {
+        let projected = strict(
+            &ty,
+            PredicateOperator::GreaterThanOrEq,
+            "1969-12-31 00:00:00",
+        )?;
+        assert_eq!(
+            projected.expect("strict >=").to_string(),
+            "name > 1969-12-31",
+            "{ty}"
+        );
+        let projected = strict(&ty, PredicateOperator::GreaterThan, "1969-12-30 23:59:59.5")?;
+        assert_eq!(
+            projected.expect("strict >").to_string(),
+            "name > 1969-12-31",
+            "{ty}"
+        );
+        let projected = strict(&ty, PredicateOperator::GreaterThan, "1970-01-01 00:00:00")?;
+        assert_eq!(
+            projected.expect("strict > at 0").to_string(),
+            "name > 1970-01-02",
+            "{ty}"
+        );
+        let projected = strict(&ty, PredicateOperator::GreaterThan, "1970-01-05 00:00:00")?;
+        assert_eq!(
+            projected.expect("strict > later").to_string(),
+            "name > 1970-01-05",
+            "{ty}"
+        );
+        let projected = strict(&ty, PredicateOperator::LessThan, "1969-12-30 23:59:59.5")?;
+        assert_eq!(
+            projected.expect("strict <").to_string(),
+            "name < 1969-12-30",
+            "{ty}"
+        );
+        assert!(strict(&ty, PredicateOperator::Eq, "1969-12-30 23:59:59.5")?.is_none());
+        let projected =
+            strict(&ty, PredicateOperator::NotEq, "1969-12-30 23:59:59.5")?.expect("strict !=");
+        assert_eq!(
+            sorted_set(&projected),
+            (PredicateOperator::NotIn, vec![
+                "1969-12-30".to_string(),
+                "1969-12-31".to_string()
+            ]),
+            "{ty}"
+        );
+        let fixture = timestamp_fixture(ty.clone());
+        let projected = Transform::Day
+            .strict_project(
+                "name",
+                &fixture.set_predicate(PredicateOperator::NotIn, vec![
+                    literal_for(&ty, "1969-12-30 23:59:59.5"),
+                    literal_for(&ty, "1970-01-03 00:00:00"),
+                ]),
+            )?
+            .expect("strict NOT IN");
+        assert_eq!(
+            sorted_set(&projected),
+            (PredicateOperator::NotIn, vec![
+                "1969-12-30".to_string(),
+                "1969-12-31".to_string(),
+                "1970-01-03".to_string()
+            ]),
+            "{ty}"
+        );
+    }
+    Ok(())
 }

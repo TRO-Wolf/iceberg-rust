@@ -88,7 +88,7 @@ LEGACY_CEILINGS: dict[str, int] = {
     "crates/iceberg/src/spec/snapshot_summary.rs": 1660,
     "crates/iceberg/src/spec/table_metadata.rs": 4517,
     "crates/iceberg/src/spec/table_metadata_builder.rs": 4105,
-    "crates/iceberg/src/spec/transform.rs": 1127,
+    "crates/iceberg/src/spec/transform.rs": 1077,
     "crates/iceberg/src/spec/values/datum.rs": 1321,
     "crates/iceberg/src/spec/values/tests.rs": 2367,
     "crates/iceberg/src/spec/view_metadata_builder.rs": 1661,
