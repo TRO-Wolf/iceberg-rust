@@ -572,10 +572,10 @@ impl ParquetWriter {
 
 impl FileWriter for ParquetWriter {
     async fn write(&mut self, batch: &arrow_array::RecordBatch) -> Result<()> {
-        // Skip empty batch
         if batch.num_rows() == 0 {
             return Ok(());
         }
+        super::decimal_precision::check_fixed_length_decimals(batch)?;
 
         self.current_row_num += batch.num_rows();
 
