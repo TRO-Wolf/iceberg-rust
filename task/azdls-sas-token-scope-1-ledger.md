@@ -608,6 +608,15 @@ endpoint. The Critic decoded `azure-storage-file-datalake` 12.24.1
 fork matches. `test_per_host_sas_token_for_wasb_uses_the_blob_host_key` now asserts the `.dfs.`
 destination.
 
+**Corrected by AZDLS-LOCATION-PORT-1 (2026-11-30).** The note above is incomplete. Java also sends the
+`.blob.`-keyed token to the `.dfs.` host, but the same `endpoint(String)` call also hands the builder's
+blob client an endpoint rewritten from `.dfs.` to `.blob.` (offsets 9-24), and Java's stat
+(`getProperties`) goes through that client. So Java sends a stat to the `.blob.` host, whichever host
+keyed the token, and the fork sends every request to `.dfs.`. The account, port and token are the same
+either way, so nothing leaks. Evidence: the AZDLS-LOCATION-PORT-1 Critic's offline Java run
+(`HEAD https://myaccount.blob.core.windows.net/myfs/a.parquet` for an `abfss` `.dfs.` location), and
+[the AZDLS-LOCATION-PORT-1 ledger](azdls-location-port-1-ledger.md) §2.6.
+
 ## 9. Round 2: Critic follow-ups
 
 The independent Critic converged on `b6f08b92c` with no S1 or S2, and accepted departures A, B and C

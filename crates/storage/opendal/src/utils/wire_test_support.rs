@@ -799,11 +799,44 @@ pub(crate) async fn check_listing_is_rejected_before_it_reaches_the_wire(
     );
 }
 
+pub(crate) const REFUSED_TEST_HOST: &str = "the test HTTP client refuses host";
+
+struct HostGuardedClient {
+    allowed_hosts: Vec<String>,
+    client: reqwest::Client,
+}
+
+impl HttpFetch for HostGuardedClient {
+    async fn fetch(
+        &self,
+        request: http::Request<Buffer>,
+    ) -> opendal::Result<http::Response<HttpBody>> {
+        let host = request.uri().host().unwrap_or_default();
+        let is_loopback_address = host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+        if !is_loopback_address && !self.allowed_hosts.iter().any(|allowed| allowed == host) {
+            return Err(opendal::Error::new(
+                opendal::ErrorKind::Unexpected,
+                format!(
+                    "{REFUSED_TEST_HOST} {host:?}; it routes only {:?} and loopback addresses",
+                    self.allowed_hosts
+                ),
+            ));
+        }
+        HttpFetch::fetch(&self.client, request).await
+    }
+}
+
 pub(crate) fn plain_http_client(resolved_hosts: &[&str], address: SocketAddr) -> HttpClient {
-    let builder = resolved_hosts
-        .iter()
-        .fold(reqwest::Client::builder().no_proxy(), |builder, host| {
-            builder.resolve(host, address)
-        });
-    HttpClient::with(builder.build().expect("the test http client builds"))
+    let builder = resolved_hosts.iter().fold(
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none()),
+        |builder, host| builder.resolve(host, address),
+    );
+    HttpClient::with(HostGuardedClient {
+        allowed_hosts: resolved_hosts.iter().map(|host| host.to_string()).collect(),
+        client: builder.build().expect("the test http client builds"),
+    })
 }

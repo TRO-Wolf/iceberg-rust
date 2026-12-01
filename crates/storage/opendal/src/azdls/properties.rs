@@ -33,6 +33,12 @@ const ADLS_SAS_TOKEN_HOST_PREFIX: &str = "adls.sas-token.";
 
 const PUBLIC_CLOUD_ENDPOINT_SUFFIX: &str = "core.windows.net";
 
+const ACCOUNT_INFERENCE_ENDPOINT_SUFFIXES: [&str; 3] = [
+    PUBLIC_CLOUD_ENDPOINT_SUFFIX,
+    "core.usgovcloudapi.net",
+    "core.chinacloudapi.cn",
+];
+
 /// Parses adls.* prefixed configuration properties.
 pub(crate) fn azdls_config_parse(mut properties: HashMap<String, String>) -> Result<AzdlsConfig> {
     let mut config = AzdlsConfig::default();
@@ -126,8 +132,13 @@ impl AzureStoragePath {
             AzureStorageScheme::Abfs | AzureStorageScheme::Abfss => "dfs",
             AzureStorageScheme::Wasb | AzureStorageScheme::Wasbs => "blob",
         };
+        let port = self
+            .port
+            .as_deref()
+            .map(|port| format!(":{port}"))
+            .unwrap_or_default();
         format!(
-            "{}.{storage_service}.{}",
+            "{}.{storage_service}.{}{port}",
             self.account_name, self.endpoint_suffix
         )
     }
@@ -145,8 +156,20 @@ pub(super) fn config_for_location(
     };
     Ok(AzdlsConfig {
         sas_token,
+        account_name: shared_key_account_name(config, path),
         ..config.clone()
     })
+}
+
+fn shared_key_account_name(config: &AzdlsConfig, path: &AzureStoragePath) -> Option<String> {
+    let is_inference_lost_to_the_port = config.account_name.is_none()
+        && config.endpoint.is_none()
+        && path.endpoint_port().is_some()
+        && ACCOUNT_INFERENCE_ENDPOINT_SUFFIXES.contains(&path.endpoint_suffix.as_str());
+    if is_inference_lost_to_the_port {
+        return Some(path.account_name.clone());
+    }
+    config.account_name.clone()
 }
 
 fn global_sas_token(
@@ -162,8 +185,8 @@ fn global_sas_token(
         return Ok(None);
     };
     let is_account_pinned = config.account_name.as_deref() == Some(path.account_name.as_str());
-    let is_endpoint_pinned =
-        config.endpoint.is_some() || path.endpoint_suffix == PUBLIC_CLOUD_ENDPOINT_SUFFIX;
+    let is_endpoint_pinned = config.endpoint.is_some()
+        || (path.endpoint_suffix == PUBLIC_CLOUD_ENDPOINT_SUFFIX && path.port.is_none());
     if is_account_pinned && is_endpoint_pinned {
         return Ok(Some(token.to_string()));
     }
@@ -187,6 +210,13 @@ fn unpinned_global_sas_token_advice(
              {ADLS_SAS_TOKEN_HOST_PREFIX}<host> keys do not apply."
         );
     }
+    if path.port.is_some() {
+        return format!(
+            "It goes only to the {ADLS_ACCOUNT_NAME} account on {PUBLIC_CLOUD_ENDPOINT_SUFFIX}. \
+             It never goes to a location with a port. If this token is for {host}, set \
+             {ADLS_SAS_TOKEN_HOST_PREFIX}{host} instead."
+        );
+    }
     if path.endpoint_suffix != PUBLIC_CLOUD_ENDPOINT_SUFFIX {
         return format!(
             "It goes only to the {ADLS_ACCOUNT_NAME} account on {PUBLIC_CLOUD_ENDPOINT_SUFFIX}. \
@@ -203,6 +233,9 @@ fn unpinned_global_sas_token_advice(
 
 #[cfg(test)]
 mod error_text_tests;
+
+#[cfg(test)]
+mod location_port_tests;
 
 #[cfg(test)]
 mod tests {
