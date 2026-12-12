@@ -1465,12 +1465,16 @@ impl<'a> SnapshotProducer<'a> {
             snapshot: new_snapshot,
         }];
         if !self.stage_only {
+            let retention = self
+                .table
+                .metadata()
+                .refs
+                .get(&self.target_branch)
+                .map(|reference| reference.retention.clone())
+                .unwrap_or_else(|| SnapshotRetention::branch(None, None, None));
             updates.push(TableUpdate::SetSnapshotRef {
                 ref_name: self.target_branch.clone(),
-                reference: SnapshotReference::new(
-                    self.snapshot_id,
-                    SnapshotRetention::branch(None, None, None),
-                ),
+                reference: SnapshotReference::new(self.snapshot_id, retention),
             });
         }
 

@@ -353,12 +353,15 @@ impl CherryPickAction {
     }
 
     fn fast_forward_commit(table: &Table, picked_id: i64) -> ActionCommit {
+        let retention = table
+            .metadata()
+            .refs
+            .get(MAIN_BRANCH)
+            .map(|reference| reference.retention.clone())
+            .unwrap_or_else(|| SnapshotRetention::branch(None, None, None));
         let updates = vec![TableUpdate::SetSnapshotRef {
             ref_name: MAIN_BRANCH.to_string(),
-            reference: SnapshotReference::new(
-                picked_id,
-                SnapshotRetention::branch(None, None, None),
-            ),
+            reference: SnapshotReference::new(picked_id, retention),
         }];
         let requirements = vec![TableRequirement::RefSnapshotIdMatch {
             r#ref: MAIN_BRANCH.to_string(),
