@@ -93,7 +93,7 @@ LEGACY_CEILINGS: dict[str, int] = {
     "crates/iceberg/src/spec/values/tests.rs": 2367,
     "crates/iceberg/src/spec/view_metadata_builder.rs": 1661,
     "crates/iceberg/src/transaction/append.rs": 1542,
-    "crates/iceberg/src/transaction/cherry_pick.rs": 2103,
+    "crates/iceberg/src/transaction/cherry_pick.rs": 2102,
     "crates/iceberg/src/transaction/delete_files.rs": 2257,
     "crates/iceberg/src/transaction/expire_cleanup.rs": 1857,
     "crates/iceberg/src/transaction/expire_snapshots.rs": 1388,
