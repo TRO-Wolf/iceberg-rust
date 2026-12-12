@@ -68,8 +68,7 @@ use uuid::Uuid;
 use crate::error::Result;
 use crate::spec::{
     DataFile, MAIN_BRANCH, ManifestContentType, ManifestEntry, ManifestFile, ManifestStatus,
-    Operation, SnapshotRef, SnapshotReference, SnapshotRetention, Struct, TableMetadata,
-    TableMetadataRef,
+    Operation, SnapshotRef, SnapshotReference, Struct, TableMetadata, TableMetadataRef,
 };
 use crate::table::Table;
 use crate::transaction::snapshot::{
@@ -353,15 +352,12 @@ impl CherryPickAction {
     }
 
     fn fast_forward_commit(table: &Table, picked_id: i64) -> ActionCommit {
-        let retention = table
-            .metadata()
-            .refs
-            .get(MAIN_BRANCH)
-            .map(|reference| reference.retention.clone())
-            .unwrap_or_else(|| SnapshotRetention::branch(None, None, None));
         let updates = vec![TableUpdate::SetSnapshotRef {
             ref_name: MAIN_BRANCH.to_string(),
-            reference: SnapshotReference::new(picked_id, retention),
+            reference: SnapshotReference::new(
+                picked_id,
+                table.metadata().branch_retention(MAIN_BRANCH),
+            ),
         }];
         let requirements = vec![TableRequirement::RefSnapshotIdMatch {
             r#ref: MAIN_BRANCH.to_string(),
