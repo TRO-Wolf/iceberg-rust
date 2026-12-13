@@ -31,8 +31,8 @@ use crate::spec::{
     DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
     ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder,
     Operation, PartitionSpecRef, Schema, Snapshot, SnapshotRef, SnapshotReference,
-    SnapshotRetention, SnapshotSummaryCollector, Struct, StructType, Summary, TableMetadata,
-    TableProperties, update_snapshot_summaries,
+    SnapshotSummaryCollector, Struct, StructType, Summary, TableMetadata, TableProperties,
+    update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -1469,7 +1469,7 @@ impl<'a> SnapshotProducer<'a> {
                 ref_name: self.target_branch.clone(),
                 reference: SnapshotReference::new(
                     self.snapshot_id,
-                    SnapshotRetention::branch(None, None, None),
+                    self.table.metadata().branch_retention(&self.target_branch),
                 ),
             });
         }

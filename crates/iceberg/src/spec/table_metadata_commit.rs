@@ -17,6 +17,7 @@
 
 use bytes::Bytes;
 
+use super::snapshot::SnapshotRetention;
 use super::table_metadata::TableMetadata;
 use super::view_metadata::ViewMetadata;
 use crate::catalog::MetadataLocation;
@@ -35,6 +36,13 @@ impl TableMetadata {
             return self.write_to(file_io, location).await;
         }
         write_hadoop_version_bytes(file_io, location, serde_json::to_vec(self)?.into()).await
+    }
+
+    pub(crate) fn branch_retention(&self, branch: &str) -> SnapshotRetention {
+        self.refs.get(branch).map_or_else(
+            || SnapshotRetention::branch(None, None, None),
+            |reference| reference.retention.clone(),
+        )
     }
 }
 
